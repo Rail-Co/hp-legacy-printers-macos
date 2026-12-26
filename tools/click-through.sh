@@ -11,7 +11,7 @@ ui() { osascript -e "tell application \"System Events\" to tell (first process w
 ui "set frontmost to true"
 ui "set position of window 1 to {20, 40}"
 set -- $(ui "get size of window 1" | tr -d ,)
-w=$1; bar=$(($2 - 800))
+w=$1; bar=$(($2 - 800 + 28))   # Platen leaves 28 points for the title bar
 click() { osascript -e "tell application \"System Events\" to click at {$((20 + w - $1)), $((40 + bar + $2))}" >/dev/null; sleep 1; }
 echo "window ${w} wide, title bar $bar"
 screencapture -x "$out/desktop-1-ready.png"

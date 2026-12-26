@@ -5,6 +5,7 @@ const RAIL_W: f32 = 132.0
 const PANEL_W: f32 = 284.0
 const BAR_H: f32 = 52.0
 const PAD: f32 = 20.0
+const TITLE_H: f32 = 28.0
 
 /// Colours borrowed from the machine: cool glass, white paper, and the green-blue of the lamp.
 @derive(Copy)
@@ -289,7 +290,7 @@ priv fn device_picker(s: State, mut v: ui.View<Msg>) {
     let has = s.device < s.devices.len()
     let name = if has { s.devices[s.device].name.clone() } else if s.searching { "Searching…" } else { "No scanner found" }
     v.col("device", ui.Box { gap: 6.0 }) { mut v =>
-        v.row("head", ui.Box { align: .Center }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
             label(mut v, "label", "Scanner")
             v.space()
             let link = v.style(ui.Style {
@@ -408,22 +409,27 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let with_rail = !s.pages.is_empty()
     let line = v.style(ui.Style { bg: .Some(c.line) })
     let root = v.style(ui.Style { bg: .Some(c.panel) })
-    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        if with_rail {
-            rail(s, mut v)
-            v.rect("edge1", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+    // Blood draws under the Mac title bar, where the window's own buttons are.
+    let top = if std.os.target() is .MacOs { TITLE_H } else { 0.0 }
+    v.col("frame", ui.Box { h: .Fill, style: root }) { mut v =>
+        if top > 0.0 { v.spacer("title", .Fill, .Fixed(top)) }
+        v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            if with_rail {
+                rail(s, mut v)
+                v.rect("edge1", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+            }
+            let used = PANEL_W + 1.0 + (if with_rail { RAIL_W + 1.0 } else { 0.0 })
+            canvas(s, mut v, w - used, h - top)
+            v.rect("edge2", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+            panel(s, mut v)
+            let cmd = ui.Mods { cmd: true }
+            v.key(.Char { ch: 'r' }, cmd, .Scan)
+            v.key(.Char { ch: 's' }, cmd, .Save)
+            v.key(.Backspace, cmd, .Delete)
+            v.key(.Delete, ui.Mods {}, .Delete)
+            v.key(.Up, ui.Mods {}, .Step(false))
+            v.key(.Down, ui.Mods {}, .Step(true))
+            v.key(.Escape, ui.Mods {}, if s.phase is .Scanning { .Cancel } else { .Dismiss })
         }
-        let used = PANEL_W + 1.0 + (if with_rail { RAIL_W + 1.0 } else { 0.0 })
-        canvas(s, mut v, w - used, h)
-        v.rect("edge2", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
-        panel(s, mut v)
-        let cmd = ui.Mods { cmd: true }
-        v.key(.Char { ch: 'r' }, cmd, .Scan)
-        v.key(.Char { ch: 's' }, cmd, .Save)
-        v.key(.Backspace, cmd, .Delete)
-        v.key(.Delete, ui.Mods {}, .Delete)
-        v.key(.Up, ui.Mods {}, .Step(false))
-        v.key(.Down, ui.Mods {}, .Step(true))
-        v.key(.Escape, ui.Mods {}, if s.phase is .Scanning { .Cancel } else { .Dismiss })
     }
 }

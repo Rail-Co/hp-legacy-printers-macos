@@ -121,7 +121,7 @@ jobs:
       - name: Build the scanner helper
         run: |
           New-Item -ItemType Directory -Force dist\Platen | Out-Null
-          clang -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS app\native\wia.c -o dist\Platen\platen-wia.exe -lole32 -loleaut32 -lshlwapi -lwiaguid -luuid
+          clang -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS -fms-runtime-lib=static app\native\wia.c -o dist\Platen\platen-wia.exe -lole32 -loleaut32 -lshlwapi -lwiaguid -luuid
           if ($LASTEXITCODE -ne 0) { throw "helper build failed" }
           python tools\check-wia-helper.py dist\Platen\platen-wia.exe
           if ($LASTEXITCODE -ne 0) { throw "helper check failed" }

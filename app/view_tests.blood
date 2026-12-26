@@ -23,18 +23,18 @@ priv fn press(mut s: State, id: ui.Id) -> Vec<Request> {
 
 test "pressing Scan in the window starts a scan" {
     let s = ready_state()
-    assert press(mut s, ui.key("root").child("panel").child("scan")) == [.StartScan]
+    assert press(mut s, ui.key("frame").child("root").child("panel").child("scan")) == [.StartScan]
     assert s.phase is .Scanning
 }
 
 test "Save cannot be pressed before there is a page" {
     let s = ready_state()
-    assert press(mut s, ui.key("root").child("panel").child("save").child("go")).is_empty()
+    assert press(mut s, ui.key("frame").child("root").child("panel").child("save").child("go")).is_empty()
 }
 
 test "pressing a resolution selects it" {
     let s = ready_state()
-    let _ = press(mut s, ui.key("root").child("panel").child("dpi").child("pick").child("600"))
+    let _ = press(mut s, ui.key("frame").child("root").child("panel").child("dpi").child("pick").child("600"))
     assert s.dpi == 600
 }
 
