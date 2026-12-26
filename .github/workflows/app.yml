@@ -53,6 +53,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Blood install failed" }
           Remove-Item install.ps1
           "$env:RUNNER_TEMP\blood\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Fetch locked packages
+        working-directory: app
+        run: |
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { throw "package fetch failed ($LASTEXITCODE)" }
       - name: Test
         working-directory: app
         run: |
