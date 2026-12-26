@@ -1,0 +1,78 @@
+name: App
+
+on:
+  push:
+    branches: ["feat/**", main]
+    paths: ["app/**", ".github/workflows/app.yml"]
+  pull_request:
+    paths: ["app/**", ".github/workflows/app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep LF line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enter the MSVC x64 environment
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($v in "INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir") {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if ($val) { "$v=$val" | Out-File $env:GITHUB_ENV -Append -Encoding utf8 }
+          }
+          "C:\Program Files\LLVM\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\Program Files\LLVM\bin\clang.exe" --version
+      - name: Install Blood
+        run: |
+          curl.exe -fsSL -o install.ps1 "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1"
+          pwsh -NoProfile -File install.ps1 -Version $env:BLOOD_VERSION -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          if ($LASTEXITCODE -ne 0) { throw "Blood install failed" }
+          Remove-Item install.ps1
+          "$env:RUNNER_TEMP\blood\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Test
+        working-directory: app
+        run: |
+          blood --version
+          blood test
+          if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
+      - name: Build
+        working-directory: app
+        run: |
+          New-Item -ItemType Directory -Force ..\dist | Out-Null
+          blood build scanapp.main -o ..\dist\scanapp.exe
+          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
+          Get-Item ..\dist\scanapp.exe | Format-List Name, Length
+      - name: Render a frame on the GPU backend
+        run: |
+          $p = Start-Process -FilePath dist\scanapp.exe -ArgumentList "--headless-render","dist\frame.png","--frames","5" -Wait -PassThru -NoNewWindow
+          "exit $($p.ExitCode)"
+          if (-not (Test-Path dist\frame.png)) { throw "no frame rendered" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: dist/

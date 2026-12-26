@@ -1,0 +1,31 @@
+namespace scanapp
+
+@derive(Copy, Eq) enum Msg { Add }
+@derive(Copy) struct State { count: u64 = 0 }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.text("count", "Windows spike: ${s.count}", ui.StyleId.none())
+        v.button("add", "Scan", .Add)
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Add => s.count += 1 }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Spike", 480.0, 240.0, State {}, draw, on) }
+}
+
+test "add counts" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(64, 480.0, 240.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("add") }, draw, on)
+    assert s.count == 1
+}
