@@ -174,7 +174,7 @@ scan: $(BUILD)/libsane-hpaio.so $(BUILD)/hpscan app
 BLOOD      ?= blood
 APP_VERSION ?= 1.0.0
 PLATEN     := $(BUILD)/Platen.app
-PLATEN_SRC := $(wildcard app/*.blood app/native/*.c app/package.lock)
+PLATEN_SRC := $(wildcard app/*.blood app/native/*.m app/package.lock)
 
 platen: $(PLATEN)/Contents/Info.plist
 

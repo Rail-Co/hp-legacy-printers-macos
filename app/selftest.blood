@@ -24,7 +24,7 @@ priv fn check(ok: bool, what: str) -> bool needs { std.sys.Stdio } {
 
 /// Works until `done` holds, for at most half a minute.
 priv fn wait(mut t: Bench, mut b: Backstage, done: |State| -> bool) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     for _ in 0..3000u64 {
         let _ = work(mut t.s, mut b, mut t.sh)
@@ -35,7 +35,7 @@ priv fn wait(mut t: Bench, mut b: Backstage, done: |State| -> bool) -> bool
 }
 
 priv fn saves(mut t: Bench, mut b: Backstage, f: Format, files: [str]) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     update(mut t.s, .SetFormat(f))
     start_save(mut t.s, mut b, std.path.join(t.dir, "scan.${f.ext()}"))
@@ -46,7 +46,7 @@ priv fn saves(mut t: Bench, mut b: Backstage, f: Format, files: [str]) -> bool
 }
 
 priv fn session(mut t: Bench, mut b: Backstage) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
     let ok = shot(mut t, "1-searching")
     ok = check(wait(mut t, mut b) { s => !s.searching }, "search ends") && ok
@@ -102,7 +102,7 @@ priv fn session(mut t: Bench, mut b: Backstage) -> bool
 
 /// `scanapp --scan-once DIR` is the hardware check: one real 75 dpi scan through the whole app.
 pub fn scan_once(dir: str, helper: Helper) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(dir)?
@@ -134,7 +134,7 @@ pub fn scan_once(dir: str, helper: Helper) -> u8
 }
 
 pub fn self_test(dir: str) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     std.sys.Fs.make_dir_all(dir)?

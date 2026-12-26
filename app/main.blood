@@ -6,6 +6,8 @@ pub const TITLE: str = "Platen"
 extern service PlatformSys {
     fn exe_path(mut out: [u8]) -> u64 = "scanapp_exe_path"
     fn set_icon() = "scanapp_set_icon"
+    fn save_dialog(name: [u8], ext: [u8], mut out: [u8]) -> i64 = "scanapp_save_dialog"
+    fn reveal(path: [u8]) = "scanapp_reveal"
 }
 
 priv fn exe_path() -> str needs { PlatformSys } {
@@ -73,21 +75,14 @@ priv fn default_name() -> str needs { std.sys.Clock } {
 }
 
 priv fn begin_save(mut s: State, mut b: Backstage)
-    needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs }
+    needs { PlatformSys, std.sys.Clock, std.sys.Fs }
 {
     let f = s.format
-    let opts = ui.desktop.SaveFileOptions {
-        title: .Some(if s.pages.len() > 1 { "Save pages" } else { "Save page" })
-        default_name: .Some(with_ext(default_name(), f))
-        allowed_extensions: [f.ext()]
-    }
-    let picked = ui.desktop.save_file(opts) catch {
-        _ => {
-            say_problem(mut s, "The save window could not be opened. Try again.")
-            return
-        }
-    }
-    let .Some(chosen) = picked else { return }
+    let room: Vec<u8> = Vec.filled<u8>(32768, 0)
+    let n = PlatformSys.save_dialog(with_ext(default_name(), f), f.ext(), mut room)
+    if n < 0 { say_problem(mut s, "The save window could not be opened. Try again.") }
+    if n <= 0 { return }
+    let chosen = std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()])
     start_save(mut s, mut b, with_ext(chosen, f))
 }
 
@@ -207,7 +202,7 @@ priv fn begin_scan(mut s: State, mut b: Backstage) needs { std.sys.Process } {
 }
 
 priv fn carry_out(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     let todo = take_requests(mut s)
     for r in todo {
@@ -222,9 +217,7 @@ priv fn carry_out(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
                 let _ = try std.sys.Fs.remove_tree(raw_path(b.dir, id))
             }
             .SaveAs => begin_save(mut s, mut b)
-            .ShowFile => {
-                let _ = try ui.desktop.reveal_file(s.saved_path)
-            }
+            .ShowFile => PlatformSys.reveal(s.saved_path)
         }
     }
     !todo.is_empty()
@@ -347,7 +340,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
 
 /// One turn of everything outside the window. True if there is something new to draw.
 priv fn work(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock }
 {
     let asked = carry_out(mut s, mut b, mut sh)
     let searched = follow_search(mut s, mut b)
@@ -363,7 +356,7 @@ priv fn open_backstage(helper: Helper) -> Backstage needs { std.sys.Fs, std.sys.
 }
 
 priv fn run_app(args: [str]) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
+    needs { ui.WindowHost, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
     fails { std.sys.IoError }
 {
     let w: f32 = 1180.0
@@ -400,7 +393,7 @@ priv fn run_app(args: [str]) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, PlatformSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+    provide { std.sys.Host, PlatformSys, ui.WindowHost } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--sim-helper" {
             return sim_helper(args.view_of()[1..]) catch { _ => 6 }
