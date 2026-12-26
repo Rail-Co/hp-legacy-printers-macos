@@ -300,8 +300,6 @@ static int scan(IWiaDevMgr2 *mgr, const WCHAR *id, const WCHAR *mode, int dpi, F
     }
     rc = NO_PICTURE;
     STATSTG st;
-    HGLOBAL none = NULL;
-    (void)none;
     if (sink.mem && IStream_Stat(sink.mem, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart > 0) {
         size_t len = (size_t)st.cbSize.QuadPart, at = 0;
         uint8_t *bytes = malloc(len);
@@ -309,7 +307,8 @@ static int scan(IWiaDevMgr2 *mgr, const WCHAR *id, const WCHAR *mode, int dpi, F
         IStream_Seek(sink.mem, zero, STREAM_SEEK_SET, NULL);
         while (bytes && at < len) {
             ULONG got = 0, ask = len - at > 1 << 20 ? 1 << 20 : (ULONG)(len - at);
-            if (FAILED(IStream_Read(sink.mem, bytes + at, ask, &got)) || got == 0) break;
+            /* shlwapi.h has an unrelated function called IStream_Read. */
+            if (FAILED(sink.mem->lpVtbl->Read(sink.mem, bytes + at, ask, &got)) || got == 0) break;
             at += got;
         }
         if (bytes && at == len) rc = bmp_to_stream(bytes, len, dpi, !color, f);
