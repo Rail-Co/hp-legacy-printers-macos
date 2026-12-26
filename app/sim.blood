@@ -1,0 +1,99 @@
+/// A pretend scanner that speaks the helper protocol, so the whole app can be tried and tested
+/// without hardware. `scanapp --sim-helper ARGS` runs it; `scanapp --demo` uses it.
+namespace scanapp
+
+/// A page of grey "text" with a colour strip, `w` by `h`.
+pub fn sim_page(w: u64, h: u64, ch: u64, dpi: u64) -> Raster {
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * ch)
+    let line = std.num.max<u64>(4, dpi / 6)
+    let margin = dpi * 3 / 4
+    for y in 0..h {
+        for x in 0..w {
+            let inside = x > margin && x + margin < w && y > margin && y + margin < h
+            let row = y / line
+            let in_text = inside && y % line < line / 3 && row % 7 != 6 && x < w - margin - (row * 53 % 90) * dpi / 100
+            let word_gap = (x / (dpi / 12 + 1) + row * 3) % 6 == 0
+            let strip = inside && y < margin + dpi / 2
+            let (r, g, b) = if strip {
+                let k = (x - margin) * 5 / (w - 2 * margin)
+                match k { 0 => (22u8, 128u8, 122u8), 1 => (226u8, 88u8, 62u8), 2 => (240u8, 180u8, 41u8), 3 => (52u8, 86u8, 139u8), _ => (40u8, 40u8, 44u8) }
+            } else if in_text && !word_gap { (58u8, 58u8, 60u8) } else { (236u8, 235u8, 232u8) }
+            if ch == 3 { data.push(r); data.push(g); data.push(b) }
+            else { data.push(((r.to_u64() * 77 + g.to_u64() * 150 + b.to_u64() * 29) >> 8).to_u8()) }
+        }
+    }
+    Raster { w, h, ch, dpi, data }
+}
+
+priv fn from_image(img: image.Image, w: u64, h: u64, ch: u64, dpi: u64) -> Raster {
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * ch)
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    for y in 0..h {
+        for x in 0..w {
+            let at = ((y * ih / h) * iw + x * iw / w) * 4
+            if ch == 3 {
+                for c in 0..3u64 { data.push(img.pixels[at + c]) }
+            } else {
+                let v = (img.pixels[at].to_u64() * 77 + img.pixels[at + 1].to_u64() * 150 + img.pixels[at + 2].to_u64() * 29) >> 8
+                data.push(v.to_u8())
+            }
+        }
+    }
+    Raster { w, h, ch, dpi, data }
+}
+
+priv fn option_value(args: [str], flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+    }
+    .None
+}
+
+/// Runs the pretend helper and returns its exit status. `SCANAPP_SIM_FAIL=3` makes a scan fail
+/// with that status, `SCANAPP_SIM_IMAGE` scans a picture and `SCANAPP_SIM_MS` sets the pause
+/// between slices of the page.
+pub fn sim_helper(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let wants_list = args.any { a => a == "-L" }
+    if wants_list {
+        std.sys.Stdio.write_out("sim:0\tDemo scanner\n")?
+        return 0
+    }
+    if std.sys.Env.var("SCANAPP_SIM_FAIL") is .Some(code) {
+        return (std.num.parse_u64(code) ?? 1).to_u8()
+    }
+    let .Some(out) = option_value(args, "-S") else { return 1 }
+    let dpi = std.num.parse_u64(option_value(args, "-r") ?? "300") ?? 300
+    let mode = option_value(args, "-m") ?? "Color"
+    let pause = std.num.parse_u64(std.sys.Env.var("SCANAPP_SIM_MS") ?? "60") ?? 60
+    let ch: u64 = if mode == "Color" { 3 } else { 1 }
+    // The glass of a DeskJet 2130: 8.5 by 11.69 inches.
+    let w = dpi * 85 / 10
+    let h = dpi * 1169 / 100
+    let r = match std.sys.Env.var("SCANAPP_SIM_IMAGE") {
+        .Some(path) => {
+            let bytes = std.sys.Fs.read(path)?
+            let img = image.decode(bytes, image.Caps.default()) catch { _ => return 5 }
+            from_image(img, w, h, ch, dpi)
+        }
+        .None => sim_page(w, h, ch, dpi)
+    }
+    if mode == "Lineart" {
+        for i in 0..r.data.len() { r.data[i] = if r.data[i] >= 128 { 255 } else { 0 } }
+    }
+    let fd = std.sys.Fs.open(out, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, encode_header(ScanHeader { w, h, ch, dpi }))?
+    let slice = w * ch * std.num.max<u64>(1, h / 40)
+    let at: u64 = 0
+    while at < r.data.len() {
+        let end = std.num.min<u64>(at + slice, r.data.len())
+        std.sys.Fs.write_all(fd, r.data.view_of()[at..end])?
+        at = end
+        if std.sys.Fs.exists("$out.stop")? { return 7 }
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+    }
+    0
+}

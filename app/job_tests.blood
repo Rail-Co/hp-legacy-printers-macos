@@ -1,0 +1,85 @@
+namespace scanapp
+
+// These tests start real child processes: a small shell script stands in for the helper, so
+// they run where `/bin/sh` exists. Windows is covered by `scanapp --self-test` in CI.
+
+priv fn script(dir: str, body: str) -> Helper needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "helper.sh")
+    std.sys.write_text(path, body)?
+    Helper { program: "/bin/sh", first: [path] }
+}
+
+priv fn drain(mut j: ScanJob) -> Progress
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    for _ in 0..500u64 {
+        let p = j.poll()?
+        if p is .Done(_) | .Failed(_) { return p }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .Waiting
+}
+
+@target(os: "macos")
+test "a scan is followed while the helper is still writing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("scanapp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let head = std.text.from_utf8_lossy(encode_header(ScanHeader { w: 4, h: 3, ch: 1, dpi: 100 }))
+        let head_file = t.join("head")?
+        std.sys.write_text(head_file, head)?
+        // `$8` is the value of `-S`.
+        let h = script(t.path(), "cat '$head_file' > \"$$8\"; printf 'aaaa' >> \"$$8\"; sleep 0.3; printf 'bbbbcccc' >> \"$$8\"\n")?
+        let raw = t.join("page.raw")?
+        let j = ScanJob.start(h, t.path(), raw, "dev", .Gray, 100)?
+        defer ScanJob.discard(move j)
+        let partial = false
+        for _ in 0..200u64 {
+            let p = j.poll()?
+            if j.at > 0 && j.preview.rows == 1 { partial = true }
+            if p is .Done(rows) { assert rows == 3; break }
+            assert !(p is .Failed(_))
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert partial
+        assert load_raster(raw)?.data == std.bytes.of_str("aaaabbbbcccc")
+    }
+}
+
+@target(os: "macos")
+test "the helper's exit status reaches the app" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("scanapp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = script(t.path(), "exit 4\n")?
+        let j = ScanJob.start(h, t.path(), t.join("p.raw")?, "dev", .Color, 300)?
+        defer ScanJob.discard(move j)
+        assert drain(mut j)? == .Failed(4)
+    }
+}
+
+@target(os: "macos")
+test "a helper that succeeds without a picture counts as failed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("scanapp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = script(t.path(), "exit 0\n")?
+        let j = ScanJob.start(h, t.path(), t.join("p.raw")?, "dev", .Color, 300)?
+        defer ScanJob.discard(move j)
+        assert drain(mut j)? == .Failed(5)
+    }
+}
+
+@target(os: "macos")
+test "a helper that is asked to stop can finish cleanly" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("scanapp")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let h = script(t.path(), "while [ ! -e \"$$8.stop\" ]; do sleep 0.02; done; exit 7\n")?
+        let j = ScanJob.start(h, t.path(), t.join("p.raw")?, "dev", .Color, 300)?
+        defer ScanJob.discard(move j)
+        assert j.poll()? == .Waiting
+        j.ask_to_stop()?
+        assert drain(mut j)? == .Failed(7)
+    }
+}

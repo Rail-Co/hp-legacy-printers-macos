@@ -1,0 +1,49 @@
+/// What a person can choose before a scan, and the words the window uses for it.
+namespace scanapp
+
+@derive(Copy, Eq, Show)
+pub enum ColorMode { Color, Gray, Lineart }
+
+pub const COLOR_MODES: [ColorMode; 3] = [.Color, .Gray, .Lineart]
+
+pub fn ColorMode.label(m: ColorMode) -> str {
+    match m { .Color => "Color", .Gray => "Gray", .Lineart => "B&W" }
+}
+
+/// The name SANE and every helper use for the mode.
+pub fn ColorMode.wire(m: ColorMode) -> str {
+    match m { .Color => "Color", .Gray => "Gray", .Lineart => "Lineart" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Paper { Glass, A4, Letter }
+
+pub const PAPERS: [Paper; 3] = [.A4, .Letter, .Glass]
+
+pub fn Paper.label(p: Paper) -> str {
+    match p { .Glass => "Full glass", .A4 => "A4", .Letter => "Letter" }
+}
+
+/// Paper size in pixels at `dpi`, or none to keep everything the scanner sees.
+pub fn Paper.pixels(p: Paper, dpi: u64) -> Option<(u64, u64)> {
+    match p {
+        .Glass => .None
+        .A4 => .Some((dpi * 2100 / 254, dpi * 2970 / 254))
+        .Letter => .Some((dpi * 85 / 10, dpi * 11))
+    }
+}
+
+pub const RESOLUTIONS: [u64; 4] = [75, 150, 300, 600]
+
+@derive(Copy, Eq, Show)
+pub enum Format { Pdf, Jpeg, Png, Tiff }
+
+pub const FORMATS: [Format; 4] = [.Pdf, .Jpeg, .Png, .Tiff]
+
+pub fn Format.label(f: Format) -> str {
+    match f { .Pdf => "PDF", .Jpeg => "JPEG", .Png => "PNG", .Tiff => "TIFF" }
+}
+
+pub fn Format.ext(f: Format) -> str {
+    match f { .Pdf => "pdf", .Jpeg => "jpg", .Png => "png", .Tiff => "tiff" }
+}

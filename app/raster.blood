@@ -1,0 +1,252 @@
+/// Scanned pixels: the stream a scanner helper writes, the full-resolution page, and the
+/// small copy the window shows while the page is still arriving.
+namespace scanapp
+
+/// Every helper starts its file with one text line padded to this many bytes, then sends
+/// 8-bit rows, top to bottom, without padding.
+pub const HEADER_LEN: u64 = 64
+
+const MAX_SIDE: u64 = 30000
+
+@derive(Copy, Eq, Show)
+pub struct ScanHeader {
+    w: u64
+    /// Expected rows. The scanner may send fewer or more.
+    h: u64
+    /// 1 for gray, 3 for RGB.
+    ch: u64
+    dpi: u64
+}
+
+pub fn encode_header(hdr: ScanHeader) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("SCAN1 ${hdr.w} ${hdr.h} ${hdr.ch} ${hdr.dpi}")
+    while out.len() < HEADER_LEN - 1 { out.push(' ') }
+    out.push('\n')
+    out
+}
+
+pub fn parse_header(bytes: [u8]) -> Option<ScanHeader> {
+    if bytes.len() < HEADER_LEN { return .None }
+    let line = std.text.from_utf8_lossy(bytes[0..HEADER_LEN])
+    let words = line.trim().split(" ")
+    if words.len() != 5 || words[0] != "SCAN1" { return .None }
+    let n: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..4u64 {
+        n[i] = std.num.parse_u64(words[i + 1]) ?? 0
+    }
+    let hdr = ScanHeader { w: n[0], h: n[1], ch: n[2], dpi: n[3] }
+    let sides_ok = hdr.w > 0 && hdr.w <= MAX_SIDE && hdr.h > 0 && hdr.h <= MAX_SIDE
+    if !sides_ok || (hdr.ch != 1 && hdr.ch != 3) || hdr.dpi == 0 { return .None }
+    .Some(hdr)
+}
+
+/// A full-resolution page: `h` rows of `w * ch` bytes.
+pub struct Raster {
+    w: u64
+    h: u64
+    ch: u64
+    dpi: u64
+    data: Vec<u8>
+}
+
+/// `r` turned clockwise by `turns` quarter turns.
+pub fn rotate(r: Raster, turns: u64) -> Raster {
+    let t = turns % 4
+    if t == 0 {
+        return Raster { w: r.w, h: r.h, ch: r.ch, dpi: r.dpi, data: r.data.clone() }
+    }
+    let (w, h) = if t == 2 { (r.w, r.h) } else { (r.h, r.w) }
+    let data: Vec<u8> = Vec.with_capacity<u8>(r.data.len())
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match t {
+                1 => (y, r.h - 1 - x)
+                2 => (r.w - 1 - x, r.h - 1 - y)
+                _ => (r.w - 1 - y, x)
+            }
+            let at = (sy * r.w + sx) * r.ch
+            for c in 0..r.ch { data.push(r.data[at + c]) }
+        }
+    }
+    Raster { w, h, ch: r.ch, dpi: r.dpi, data }
+}
+
+/// The top left `w` by `h` pixels of `r`, which is where paper is placed on the glass.
+pub fn crop(move r: Raster, w: u64, h: u64) -> Raster {
+    if w >= r.w && h >= r.h { return r }
+    let nw = std.num.min<u64>(w, r.w)
+    let nh = std.num.min<u64>(h, r.h)
+    let data: Vec<u8> = Vec.with_capacity<u8>(nw * nh * r.ch)
+    for y in 0..nh {
+        let from = y * r.w * r.ch
+        for i in from..from + nw * r.ch { data.push(r.data[i]) }
+    }
+    Raster { w: nw, h: nh, ch: r.ch, dpi: r.dpi, data }
+}
+
+/// Where black and white sit on a page.
+@derive(Copy, Eq, Show)
+pub struct Levels { black: u8 = 0, white: u8 = 255 }
+
+/// Finds the paper's own brightness (the most common light tone) and the darkest ink.
+pub fn find_levels(r: Raster) -> Levels {
+    let hist: [u64; 256] = [0; 256]
+    let px = r.w * r.h
+    // A page has millions of pixels; about 200,000 spread over it are plenty.
+    let step = std.num.max<u64>(1, px / 200000)
+    let seen: u64 = 0
+    let i: u64 = 0
+    while i < px {
+        let v = if r.ch == 1 { r.data[i].to_u64() } else {
+            let at = i * 3
+            (r.data[at].to_u64() * 77 + r.data[at + 1].to_u64() * 150 + r.data[at + 2].to_u64() * 29) >> 8
+        }
+        hist[v] += 1
+        seen += 1
+        i += step
+    }
+    if seen == 0 { return Levels {} }
+    let paper: u64 = 255
+    for v in 160..256u64 {
+        if hist[v] > hist[paper] { paper = v }
+    }
+    let dark: u64 = 0
+    let below: u64 = 0
+    while dark < 255 && below + hist[dark] <= seen / 200 {
+        below += hist[dark]
+        dark += 1
+    }
+    let white = paper - 6
+    // Too little contrast to stretch: a blank page. Only lift the paper.
+    let black = if dark + 80 > white { white - 120 } else { dark }
+    Levels { black: black.to_u8(), white: white.to_u8() }
+}
+
+pub fn Levels.map(lv: Levels, v: u8) -> u8 {
+    let lo = lv.black.to_u64()
+    let hi = lv.white.to_u64()
+    let x = v.to_u64()
+    if x <= lo { return 0 }
+    if x >= hi { return 255 }
+    ((x - lo) * 255 / (hi - lo)).to_u8()
+}
+
+priv fn Levels.table(lv: Levels) -> [u8; 256] {
+    let lut: [u8; 256] = [0; 256]
+    for i in 0..256u64 { lut[i] = lv.map(i.to_u8()) }
+    lut
+}
+
+/// Stretches the page so the paper is white and the ink is black.
+pub fn clean(mut r: Raster, lv: Levels) {
+    let lut = lv.table()
+    for i in 0..r.data.len() { r.data[i] = lut[r.data[i].to_u64()] }
+}
+
+/// The on-screen copy of a page, shrunk by a whole number as the rows arrive. Pixels are RGBA;
+/// rows that have not been scanned yet are transparent.
+pub struct Preview {
+    w: u64
+    h: u64
+    /// Finished preview rows.
+    rows: u64 = 0
+    rgba: Vec<u8> = []
+    hdr: ScanHeader
+    /// Page pixels per preview pixel, both ways.
+    k: u64
+    sums: Vec<u64> = []
+    /// Position in the page row being read, in bytes, and page rows added to `sums`.
+    col: u64 = 0
+    row_in_block: u64 = 0
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+pub fn Preview.start(hdr: ScanHeader, max_edge: u64) -> Preview {
+    let k = std.num.max<u64>(1, div_up(std.num.max<u64>(hdr.w, hdr.h), max_edge))
+    let w = div_up(hdr.w, k)
+    let h = div_up(hdr.h, k)
+    Preview {
+        w, h, hdr, k
+        rgba: Vec.filled<u8>(w * h * 4, 0)
+        sums: Vec.filled<u64>(w * hdr.ch, 0)
+    }
+}
+
+priv fn close_block(mut p: Preview) {
+    if p.row_in_block == 0 { return }
+    if p.rows == p.h {
+        for _ in 0..p.w * 4 { p.rgba.push(0) }
+        p.h += 1
+    }
+    let ch = p.hdr.ch
+    let at = p.rows * p.w * 4
+    for x in 0..p.w {
+        let across = std.num.min<u64>(p.k, p.hdr.w - x * p.k)
+        let n = across * p.row_in_block
+        for c in 0..3u64 {
+            let s = x * ch + (if ch == 3 { c } else { 0 })
+            p.rgba[at + x * 4 + c] = (p.sums[s] / n).to_u8()
+        }
+        p.rgba[at + x * 4 + 3] = 255
+    }
+    for i in 0..p.sums.len() { p.sums[i] = 0 }
+    p.rows += 1
+    p.row_in_block = 0
+}
+
+/// Adds the next bytes of the page, cut anywhere.
+pub fn Preview.feed(mut p: Preview, bytes: [u8]) {
+    let ch = p.hdr.ch
+    let stride = p.hdr.w * ch
+    for b in bytes {
+        let x = p.col / ch
+        p.sums[x / p.k * ch + p.col % ch] += b.to_u64()
+        p.col += 1
+        if p.col == stride {
+            p.col = 0
+            p.row_in_block += 1
+            if p.row_in_block == p.k { close_block(mut p) }
+        }
+    }
+}
+
+/// Ends the page at the last whole row that arrived.
+pub fn Preview.finish(mut p: Preview) {
+    if p.col > 0 {
+        // A torn last row would skew the averages of the block it sits in.
+        for i in 0..p.sums.len() {
+            if p.row_in_block == 0 { p.sums[i] = 0 }
+        }
+        p.col = 0
+    }
+    close_block(mut p)
+    p.h = p.rows
+    p.rgba.truncate(p.w * p.h * 4)
+}
+
+/// The picture to put on screen: cut to the paper, cleaned and turned like the saved file.
+pub fn Preview.shown(p: Preview, paper: Paper, lv: Levels, turns: u64) -> (u64, u64, Vec<u8>) {
+    let (cw, ch) = match paper.pixels(p.hdr.dpi) {
+        .Some((w, h)) => (std.num.min<u64>(p.w, div_up(w, p.k)), std.num.min<u64>(p.h, div_up(h, p.k)))
+        .None => (p.w, p.h)
+    }
+    let r = crop(Raster { w: p.w, h: p.h, ch: 4, dpi: p.hdr.dpi, data: p.rgba.clone() }, cw, ch)
+    if lv != (Levels {}) {
+        let lut = lv.table()
+        for i in 0..r.data.len() {
+            if i % 4 != 3 { r.data[i] = lut[r.data[i].to_u64()] }
+        }
+    }
+    if turns % 4 != 0 { r = rotate(r, turns) }
+    (r.w, r.h, r.data)
+}
+
+/// Black and white points measured on the small picture, used for the saved file as well.
+pub fn Preview.levels(p: Preview) -> Levels {
+    let rgb: Vec<u8> = Vec.with_capacity<u8>(p.w * p.h * 3)
+    for i in 0..p.w * p.h {
+        for c in 0..3u64 { rgb.push(p.rgba[i * 4 + c]) }
+    }
+    find_levels(Raster { w: p.w, h: p.h, ch: 3, dpi: p.hdr.dpi, data: rgb })
+}

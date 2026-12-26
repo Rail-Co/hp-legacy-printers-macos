@@ -1,8 +1,22 @@
+/// The scanner app: one Blood program for macOS and Windows.
 Package {
     name: "scanapp"
     entry: "scanapp.main"
+    toolchain: "0.0.23"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
     ]
-    toolchain: "0.0.23"
+    test_deps: [Dep { name: "pdf", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["scanapp_*"]
+        macos: Link { c_sources: ["native/platform.c"] }
+        windows: Link {
+            c_sources: ["native/platform.c"]
+            c_flags: ["-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
 }

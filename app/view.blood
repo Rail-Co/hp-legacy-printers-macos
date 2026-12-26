@@ -1,0 +1,429 @@
+/// The window: pages on the left, the page itself on the scanner's glass, settings on the right.
+namespace scanapp
+
+const RAIL_W: f32 = 132.0
+const PANEL_W: f32 = 284.0
+const BAR_H: f32 = 52.0
+const PAD: f32 = 20.0
+
+/// Colours borrowed from the machine: cool glass, white paper, and the green-blue of the lamp.
+@derive(Copy)
+struct Ink {
+    glass: ui.Color
+    panel: ui.Color
+    raised: ui.Color
+    line: ui.Color
+    text: ui.Color
+    quiet: ui.Color
+    accent: ui.Color
+    on_accent: ui.Color
+    lamp: ui.Color
+    bad: ui.Color
+    bad_bg: ui.Color
+}
+
+priv fn ink() -> Ink {
+    Ink {
+        glass: ui.Color.from_rgb(0xcfd6d5, 1.0)
+        panel: ui.Color.from_rgb(0xf3f6f5, 1.0)
+        raised: ui.Color.from_rgb(0xffffff, 1.0)
+        line: ui.Color.from_rgb(0xc8d1cf, 1.0)
+        text: ui.Color.from_rgb(0x17211f, 1.0)
+        quiet: ui.Color.from_rgb(0x566360, 1.0)
+        accent: ui.Color.from_rgb(0x0b6b64, 1.0)
+        on_accent: ui.Color.from_rgb(0xffffff, 1.0)
+        lamp: ui.Color.from_rgb(0x2fe0c8, 1.0)
+        bad: ui.Color.from_rgb(0x9c2f1f, 1.0)
+        bad_bg: ui.Color.from_rgb(0xfbe9e4, 1.0)
+    }
+}
+
+/// Text in a painted box that is not a button; text alone paints no background.
+priv fn plate(mut v: ui.View<Msg>, key: str, words: str, w: ui.Sizing, h: f32, st: ui.Style, flags: u8) {
+    let box = v.style(ui.Style { font: ui.Font {}, ..st })
+    let ink_only = v.style(ui.Style { font: st.font, color: st.color })
+    v.row(key, ui.Box { style: box, w, h: .Fixed(h), align: .Center }) { mut v =>
+        v.describe(flags, "")
+        v.text_box("words", words, w, .Hug, ink_only)
+    }
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, s: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ink().quiet) })
+    v.text(key, s, st)
+}
+
+/// One choice out of a few, all visible.
+priv fn choice(mut v: ui.View<Msg>, key: str, names: [str], msgs: [Msg], picked: u64, on: bool) {
+    let c = ink()
+    let track = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(c.panel, c.text, 0.07))
+        radius: 8.0
+        pad: ui.Insets.all(2.0)
+        opacity: if on { 1.0 } else { 0.5 }
+    })
+    v.row(key, ui.Box { style: track, gap: 2.0, h: .Fixed(32.0) }) { mut v =>
+        for i in 0..names.len() {
+            let is_on = i == picked
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(12.5, if is_on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                radius: 6.0
+                pad: ui.Insets.xy(2.0, 6.0)
+                bg: .Some(if is_on { c.raised } else { ui.Color.clear() })
+                hover_bg: .Some(if is_on { c.raised } else { c.text.with_alpha(0.06) })
+                pressed_bg: .Some(if is_on { c.raised } else { c.text.with_alpha(0.12) })
+                color: .Some(if is_on { c.text } else { c.quiet })
+                border_w: if is_on { 1.0 } else { 0.0 }
+                border: .Some(c.line)
+            })
+            v.button_box(names[i], names[i], .Fill, .Fill, st, msgs[i])
+            v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Weight { Strong, Soft }
+
+priv fn push(mut v: ui.View<Msg>, key: str, name: str, weight: Weight, h: f32, on: bool, msg: Msg) {
+    let c = ink()
+    let strong = weight is .Strong
+    let bg = if strong { c.accent } else { c.raised }
+    let fg = if strong { c.on_accent } else { c.text }
+    let base = ui.Style {
+        font: ui.Font.aligned(if strong { 14.0 } else { 13.0 }, ui.FACE_SEMIBOLD, .Center)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, (h - 18.0) / 2.0)
+        bg: .Some(bg)
+        color: .Some(fg)
+        border_w: if strong { 0.0 } else { 1.0 }
+        border: .Some(c.line)
+        opacity: if on { 1.0 } else { 0.45 }
+    }
+    if on {
+        let st = v.style(ui.Style {
+            hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.08))
+            pressed_bg: .Some(ui.Color.over_srgb(bg, fg, 0.16))
+            ..base
+        })
+        v.button_box(key, name, .Fill, .Fixed(h), st, msg)
+    } else {
+        plate(mut v, key, name, .Fill, h, base, ui.DISABLED)
+    }
+}
+
+priv fn tool(mut v: ui.View<Msg>, key: str, name: str, active: bool, on: bool, msg: Msg) {
+    let c = ink()
+    let base = ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        bg: .Some(if active { c.accent } else { ui.Color.clear() })
+        color: .Some(if active { c.on_accent } else { c.text })
+        opacity: if on { 1.0 } else { 0.4 }
+    }
+    if on {
+        let st = v.style(ui.Style {
+            hover_bg: .Some(if active { c.accent } else { c.text.with_alpha(0.08) })
+            pressed_bg: .Some(if active { c.accent } else { c.text.with_alpha(0.15) })
+            ..base
+        })
+        v.button_box(key, name, .Hug, .Fixed(28.0), st, msg)
+        if active { v.describe(ui.SELECTABLE | ui.SELECTED, "") }
+    } else {
+        plate(mut v, key, name, .Hug, 28.0, base, ui.DISABLED)
+    }
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let st = v.style(ui.Style { bg: .Some(c.panel), pad: ui.Insets.all(12.0) })
+    v.scroll("rail", ui.Box { style: st, w: .Fixed(RAIL_W), h: .Fill, gap: 12.0 }) { mut v =>
+        for i in 0..s.pages.len() {
+            let p = s.pages[i]
+            let on = i == s.sel && !(s.phase is .Scanning | .Stopping)
+            let (w, h) = fit(p.tw.to_f32(), p.th.to_f32(), 84.0, 104.0)
+            let cell = v.style(ui.Style {
+                radius: 8.0
+                pad: ui.Insets.xy(0.0, 8.0)
+                bg: .Some(if on { c.accent.with_alpha(0.14) } else { ui.Color.clear() })
+                hover_bg: .Some(if on { c.accent.with_alpha(0.14) } else { c.text.with_alpha(0.05) })
+            })
+            v.col_ix(p.id, ui.Box { style: cell, align: .Center, gap: 6.0 }) { mut v =>
+                v.on_click(.Select(i))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Page ${i + 1}")
+                let edge = v.style(ui.Style {
+                    border_w: if on { 2.0 } else { 1.0 }
+                    border: .Some(if on { c.accent } else { c.line })
+                    bg: .Some(c.raised)
+                })
+                v.stack("sheet", ui.Box { style: edge, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                    if !p.tex.is_none() { v.image("pic", ui.Size { w, h }, p.tex) }
+                }
+                let num = v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Center)
+                    color: .Some(if on { c.accent } else { c.quiet })
+                })
+                v.text("num", "${i + 1}", num)
+            }
+        }
+    }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let st = v.style(ui.Style { bg: .Some(c.panel), pad: ui.Insets.xy(12.0, 12.0) })
+    let idle = s.phase is .Idle
+    let has = s.sel < s.pages.len()
+    v.row("bar", ui.Box { style: st, h: .Fixed(BAR_H), gap: 2.0, align: .Center }) { mut v =>
+        tool(mut v, "left", "Rotate left", false, idle && has, .Turn(3))
+        tool(mut v, "right", "Rotate right", false, idle && has, .Turn(1))
+        tool(mut v, "clean", "Whiten paper", has && s.pages[s.sel].cleaned, idle && has, .Clean)
+        tool(mut v, "up", "Move up", false, idle && has && s.sel > 0, .MoveUp)
+        tool(mut v, "down", "Move down", false, idle && s.sel + 1 < s.pages.len(), .MoveDown)
+        tool(mut v, "delete", "Delete page", false, idle && has, .Delete)
+        v.space()
+        tool(mut v, "zoom", if s.zoomed { "Whole page" } else { "Zoom in" }, false, idle && has, .Zoom)
+    }
+}
+
+/// The page while it is being scanned: finished rows, the lamp, then empty paper.
+priv fn live_sheet(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let c = ink()
+    let sheet = v.style(ui.Style {
+        bg: .Some(c.raised.with_alpha(0.45)), clip_children: true
+        shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.16
+    })
+    let done = if s.live.rows == 0 { h * s.live.sweep } else { h * s.live.rows.to_f32() / s.live.th.to_f32() }
+    v.stack("live", ui.Box { style: sheet, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if !s.live.tex.is_none() && s.live.rows > 0 { v.image("pic", ui.Size { w, h }, s.live.tex) }
+        v.col("sweep", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            v.spacer("done", .Fill, .Fixed(std.num.max<f32>(0.0, std.num.min<f32>(done, h - 3.0))))
+            v.rect("lamp", ui.Box { h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(c.lamp) }) })
+            let glow = ui.Gradient { from: c.lamp.with_alpha(0.55), to: c.lamp.with_alpha(0.0), vertical: true }
+            v.rect("glow", ui.Box {
+                h: .Fixed(std.num.max<f32>(0.0, std.num.min<f32>(42.0, h - done - 3.0)))
+                style: v.style(ui.Style { gradient: .Some(glow) })
+            })
+        }
+    }
+}
+
+priv fn empty_glass(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let c = ink()
+    let sheet = v.style(ui.Style {
+        bg: .Some(c.raised.with_alpha(0.35)), border_w: 1.5, border: .Some(c.raised.with_alpha(0.9))
+        pad: ui.Insets.all(28.0)
+    })
+    let head = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let body = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(c.quiet) })
+    let (title, text) = if s.devices.len() > 0 {
+        ("Place the page face down", "Line it up with the corner mark on the glass, close the lid, then press Scan. The page appears here before anything is saved.")
+    } else if s.searching {
+        ("Looking for your scanner", "This takes a few seconds.")
+    } else {
+        ("No scanner found", "Switch the printer on, connect it by USB, then press Search again.")
+    }
+    v.col("glass", ui.Box { style: sheet, w: .Fixed(w), h: .Fixed(h), gap: 8.0, justify: .End }) { mut v =>
+        v.text("title", title, head)
+        v.text("text", text, body)
+    }
+}
+
+priv fn page_line(s: State) -> str {
+    let p = s.pages[s.sel]
+    let (w, h) = p.paper.pixels(p.hdr.dpi) ?? (p.hdr.w, p.hdr.h)
+    let pw = std.num.min<u64>(w, p.hdr.w)
+    let ph = std.num.min<u64>(h, p.hdr.h)
+    let (a, b) = if p.turns % 2 == 0 { (pw, ph) } else { (ph, pw) }
+    "Page ${s.sel + 1} of ${s.pages.len()}, ${p.mode.label()}, ${p.hdr.dpi} dpi, $a × $b pixels"
+}
+
+priv fn canvas(s: State, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let c = ink()
+    let scanning = s.phase is .Scanning | .Stopping
+    let bg = v.style(ui.Style { bg: .Some(c.glass) })
+    let room_h = h - BAR_H - 38.0 - 2.0 * PAD
+    let room_w = w - 2.0 * PAD
+    v.col("canvas", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        toolbar(s, mut v)
+        let desk = ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(PAD) }
+        if scanning {
+            let (pw, ph) = if s.live.tw == 0 { fit(85.0, 117.0, room_w, room_h) }
+                else { fit(s.live.tw.to_f32(), s.live.th.to_f32(), room_w, room_h) }
+            v.col("desk", desk) { mut v => live_sheet(s, mut v, pw, ph) }
+        } else if s.sel < s.pages.len() {
+            let p = s.pages[s.sel]
+            let sheet = v.style(ui.Style { bg: .Some(c.raised), shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.2 })
+            let (pw, ph) = if s.zoomed {
+                (room_w, room_w * p.th.to_f32() / std.num.max<f32>(1.0, p.tw.to_f32()))
+            } else { fit(p.tw.to_f32(), p.th.to_f32(), room_w, room_h) }
+            if s.zoomed {
+                v.scroll("zoom", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(PAD) }) { mut v =>
+                    v.image_styled("page", ui.Size { w: pw, h: ph }, p.tex, sheet)
+                    v.describe(0, "Scanned page ${s.sel + 1}")
+                }
+            } else {
+                v.col("desk", desk) { mut v =>
+                    v.image_styled("page", ui.Size { w: pw, h: ph }, p.tex, sheet)
+                    v.describe(0, "Scanned page ${s.sel + 1}")
+                }
+            }
+        } else {
+            let (pw, ph) = fit(210.0, 297.0, room_w, room_h)
+            v.col("desk", desk) { mut v => empty_glass(s, mut v, pw, ph) }
+        }
+        let foot = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(c.quiet) })
+        let line = if s.phase is .Stopping { "Stopping. The scanner is returning to its start position." }
+            else if scanning && s.live.rows == 0 { "Waiting for the scanner. An old lamp can need 20 seconds to warm up." }
+            else if scanning { "Scanning. Keep the lid closed." }
+            else if s.sel < s.pages.len() { page_line(s) }
+            else { "" }
+        v.text_box("foot", line, .Fill, .Fixed(38.0), foot)
+    }
+}
+
+priv fn device_picker(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let has = s.device < s.devices.len()
+    let name = if has { s.devices[s.device].name.clone() } else if s.searching { "Searching…" } else { "No scanner found" }
+    v.col("device", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            label(mut v, "label", "Scanner")
+            v.space()
+            let link = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c.accent), radius: 4.0
+                pad: ui.Insets.xy(4.0, 2.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(c.accent.with_alpha(0.1))
+            })
+            if !s.searching && s.phase is .Idle { v.button_styled("again", "Search again", link, .FindDevices) }
+        }
+        let many = s.devices.len() > 1
+        let box = ui.Style {
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+            pad: ui.Insets.xy(12.0, 10.0), radius: 8.0
+            bg: .Some(c.raised), border_w: 1.0, border: .Some(c.line)
+            hover_bg: .Some(if many { ui.Color.over_srgb(c.raised, c.text, 0.04) } else { c.raised })
+            color: .Some(if has { c.text } else { c.quiet })
+        }
+        if many { v.button_box("name", if s.menu_open { "$name ▴" } else { "$name ▾" }, .Fill, .Fixed(40.0), v.style(box), .ToggleDevices) }
+        else { plate(mut v, "name", name, .Fill, 40.0, box, 0) }
+        if s.menu_open {
+            let menu = v.style(ui.Style {
+                bg: .Some(c.raised), radius: 8.0, border_w: 1.0, border: .Some(c.line), pad: ui.Insets.all(4.0)
+                shadow_blur: 14.0, shadow_dy: 5.0, shadow_alpha: 0.18, overlay: true, blocks_input: false
+            })
+            v.col("menu", ui.Box { style: menu, gap: 2.0 }) { mut v =>
+                for i in 0..s.devices.len() {
+                    let row = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, if i == s.device { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+                        pad: ui.Insets.xy(8.0, 7.0), radius: 5.0, color: .Some(c.text)
+                        bg: .Some(ui.Color.clear()), hover_bg: .Some(c.accent.with_alpha(0.12))
+                    })
+                    v.button_box("d${i}", s.devices[i].name, .Fill, .Fixed(32.0), row, .PickDevice(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn notice(n: Notice, mut v: ui.View<Msg>) {
+    let c = ink()
+    let st = v.style(ui.Style {
+        bg: .Some(if n.bad { c.bad_bg } else { c.accent.with_alpha(0.12) })
+        radius: 8.0, pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let words = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(if n.bad { c.bad } else { c.text })
+    })
+    v.col("notice", ui.Box { style: st, gap: 8.0 }) { mut v =>
+        v.text("words", n.text, words)
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            if n.can_reveal { push(mut v, "show", "Show file", .Soft, 28.0, true, .Reveal) }
+            push(mut v, "ok", "Dismiss", .Soft, 28.0, true, .Dismiss)
+        }
+    }
+}
+
+priv fn close_question(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let st = v.style(ui.Style { bg: .Some(c.bad_bg), radius: 8.0, pad: ui.Insets.xy(12.0, 10.0) })
+    let words = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c.bad) })
+    v.col("closing", ui.Box { style: st, gap: 8.0 }) { mut v =>
+        v.text("words", "Your scanned pages have unsaved changes and will be lost if you close.", words)
+        push(mut v, "save", "Save first", .Soft, 28.0, s.phase is .Idle, .Save)
+        v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+            push(mut v, "keep", "Keep open", .Soft, 28.0, true, .Dismiss)
+            push(mut v, "close", "Close", .Soft, 28.0, true, .CloseAnyway)
+        }
+    }
+}
+
+priv fn index_of<T: Eq + Copy>(all: [T], x: T) -> u64 {
+    for i in 0..all.len() { if all[i] == x { return i } }
+    0
+}
+
+priv fn panel(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let idle = s.phase is .Idle
+    let st = v.style(ui.Style { bg: .Some(c.panel), pad: ui.Insets.all(18.0) })
+    v.col("panel", ui.Box { style: st, w: .Fixed(PANEL_W), h: .Fill, gap: 16.0 }) { mut v =>
+        device_picker(s, mut v)
+        v.col("color", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "label", "Color")
+            choice(mut v, "pick", [m.label() for m in COLOR_MODES], [Msg.SetColor(m) for m in COLOR_MODES], index_of(COLOR_MODES, s.color), idle)
+        }
+        v.col("dpi", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "label", "Resolution (dpi)")
+            choice(mut v, "pick", ["$d" for d in RESOLUTIONS], [Msg.SetDpi(d) for d in RESOLUTIONS], index_of(RESOLUTIONS, s.dpi), idle)
+        }
+        v.col("paper", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "label", "Paper")
+            choice(mut v, "pick", [p.label() for p in PAPERS], [Msg.SetPaper(p) for p in PAPERS], index_of(PAPERS, s.paper), idle)
+        }
+        if s.phase is .Scanning { push(mut v, "stop", "Stop scan", .Soft, 44.0, true, .Cancel) }
+        else if s.phase is .Stopping { push(mut v, "stop", "Stopping…", .Soft, 44.0, false, .Cancel) }
+        else { push(mut v, "scan", if s.pages.is_empty() { "Scan" } else { "Scan next page" }, .Strong, 44.0, s.can_scan(), .Scan) }
+        if s.confirm_close { close_question(s, mut v) }
+        else if s.notice is .Some(n) { notice(n, mut v) }
+        v.space()
+        v.col("save", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "label", "Save as")
+            choice(mut v, "pick", [f.label() for f in FORMATS], [Msg.SetFormat(f) for f in FORMATS], index_of(FORMATS, s.format), !(s.phase is .Saving))
+            v.spacer("gap", .Fill, .Fixed(4.0))
+            let n = s.pages.len()
+            let name = if s.phase is .Saving { "Saving…" }
+                else if n > 1 { "Save $n pages" }
+                else { "Save page" }
+            push(mut v, "go", name, .Soft, 40.0, idle && n > 0, .Save)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let c = ink()
+    let w = v.width()
+    let h = v.height()
+    let with_rail = !s.pages.is_empty()
+    let line = v.style(ui.Style { bg: .Some(c.line) })
+    let root = v.style(ui.Style { bg: .Some(c.panel) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if with_rail {
+            rail(s, mut v)
+            v.rect("edge1", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+        }
+        let used = PANEL_W + 1.0 + (if with_rail { RAIL_W + 1.0 } else { 0.0 })
+        canvas(s, mut v, w - used, h)
+        v.rect("edge2", ui.Box { w: .Fixed(1.0), h: .Fill, style: line })
+        panel(s, mut v)
+        let cmd = ui.Mods { cmd: true }
+        v.key(.Char { ch: 'r' }, cmd, .Scan)
+        v.key(.Char { ch: 's' }, cmd, .Save)
+        v.key(.Backspace, cmd, .Delete)
+        v.key(.Delete, ui.Mods {}, .Delete)
+        v.key(.Up, ui.Mods {}, .Step(false))
+        v.key(.Down, ui.Mods {}, .Step(true))
+        v.key(.Escape, ui.Mods {}, if s.phase is .Scanning { .Cancel } else { .Dismiss })
+    }
+}

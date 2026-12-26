@@ -3,9 +3,7 @@ name: App
 on:
   push:
     branches: ["feat/**", main]
-    paths: ["app/**", ".github/workflows/app.yml"]
   pull_request:
-    paths: ["app/**", ".github/workflows/app.yml"]
   workflow_dispatch:
 
 permissions:
@@ -17,12 +15,64 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.23"
+  APP_VERSION: "1.0.0"
 
 jobs:
+  macos:
+    name: macOS package
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+      - name: Test
+        working-directory: app
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+      - name: Build the package
+        run: make pkg -j4 APP_VERSION="$APP_VERSION"
+      - name: Run a whole session with the pretend scanner
+        env:
+          SCANAPP_SIM_IMAGE: ${{ github.workspace }}/docs/color-scan-after-fix.jpg
+        run: |
+          build/Platen.app/Contents/MacOS/Platen --self-test "$PWD/session"
+          test "$(stat -f %Lp session/scan.pdf)" = 644
+          file session/scan*
+      - name: Install the package and look at the result
+        run: |
+          sudo installer -pkg build/hp-legacy-printers-macos.pkg -target /
+          grep hplip-postinstall /var/log/install.log | tail -8
+          test -x /Applications/Platen.app/Contents/MacOS/Platen
+          test ! -e "/Applications/HP Scan.app"
+          codesign --verify --strict /Applications/Platen.app
+          /Library/Printers/HPLIP/bin/hpscan -L
+          sudo /Library/Printers/HPLIP/uninstall.sh
+          test ! -e /Applications/Platen.app
+          test ! -e /Library/Printers/HPLIP
+      - run: mkdir -p dist && cp build/hp-legacy-printers-macos.pkg dist/Platen-macOS.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/Platen-macOS.pkg
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-session
+          path: session/
+
   windows:
-    name: Windows x64
+    name: Windows installer
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -61,23 +111,68 @@ jobs:
       - name: Test
         working-directory: app
         run: |
-          blood --version
           blood test
           if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
-      - name: Build
+      - name: Build the scanner helper
+        run: |
+          New-Item -ItemType Directory -Force dist\Platen | Out-Null
+          clang -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS app\native\wia.c -o dist\Platen\platen-wia.exe -lole32 -loleaut32 -lshlwapi -lwiaguid -luuid
+          if ($LASTEXITCODE -ne 0) { throw "helper build failed" }
+          python tools\check-wia-helper.py dist\Platen\platen-wia.exe
+          if ($LASTEXITCODE -ne 0) { throw "helper check failed" }
+          dist\Platen\platen-wia.exe -L
+          "listing scanners: exit $LASTEXITCODE (0 none attached, 2 no WIA on this server)"
+          if ($LASTEXITCODE -notin 0, 2) { throw "listing scanners failed" }
+          exit 0
+      - name: Build the app
         working-directory: app
         run: |
-          New-Item -ItemType Directory -Force ..\dist | Out-Null
-          blood build scanapp.main -o ..\dist\scanapp.exe
+          blood build scanapp.main -o ..\dist\Platen\Platen.exe
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-          Get-Item ..\dist\scanapp.exe | Format-List Name, Length
-      - name: Render a frame on the GPU backend
+          Copy-Item ..\packaging\icon\platen.ico, ..\LICENSE ..\dist\Platen\
+      - name: Check that no extra runtime is needed
         run: |
-          $p = Start-Process -FilePath dist\scanapp.exe -ArgumentList "--headless-render","dist\frame.png","--frames","5" -Wait -PassThru -NoNewWindow
-          "exit $($p.ExitCode)"
-          if (-not (Test-Path dist\frame.png)) { throw "no frame rendered" }
+          $dlls = foreach ($f in "Platen.exe","platen-wia.exe") { llvm-readobj --coff-imports "dist\Platen\$f" | Select-String "^\s+Name: (.*)" | ForEach-Object { $_.Matches[0].Groups[1].Value } }
+          $dlls | Sort-Object -Unique
+          if ($dlls -match "vcruntime|msvcp") { throw "needs the Visual C++ runtime" }
+      - name: Run a whole session with the pretend scanner
+        run: |
+          $env:SCANAPP_SIM_IMAGE = "$PWD\docs\color-scan-after-fix.jpg"
+          $p = Start-Process -FilePath dist\Platen\Platen.exe -ArgumentList "--self-test","$PWD\session" -Wait -PassThru -NoNewWindow -RedirectStandardError session.log
+          Get-Content session.log
+          if ($p.ExitCode -ne 0) { throw "session failed ($($p.ExitCode))" }
+      - name: Build the installer
+        run: |
+          choco install innosetup --no-progress -y | Select-Object -Last 3
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$env:APP_VERSION" packaging\windows\platen.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer failed" }
+      - name: Install it, open the real window, uninstall it
+        run: |
+          $dir = "$env:RUNNER_TEMP\installed"
+          Start-Process dist\Platen-Setup-x64.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/CURRENTUSER","/DIR=$dir" -Wait
+          $p = Start-Process "$dir\Platen.exe" -ArgumentList "--demo" -PassThru
+          Start-Sleep 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "the app closed by itself ($($p.ExitCode))" }
+          "window: '$($p.MainWindowTitle)'"
+          if ($p.MainWindowTitle -ne "Platen") { throw "no window" }
+          New-Item -ItemType Directory -Force session | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+          $shot.Save("$PWD\session\desktop.png")
+          $null = $p.CloseMainWindow()
+          if (-not $p.WaitForExit(15000)) { throw "the window did not close" }
+          "closed with exit $($p.ExitCode)"
+          Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/Platen-Setup-x64.exe
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows
-          path: dist/
+          name: windows-session
+          path: session/

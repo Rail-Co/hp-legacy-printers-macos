@@ -1,0 +1,236 @@
+/// Turns finished pages into files. Every format records the scan resolution, so a page prints
+/// at the size of the paper it came from.
+namespace scanapp
+
+const JPEG_QUALITY: u32 = 90
+
+priv fn to_image(r: Raster) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(r.w * r.h * 4)
+    for i in 0..r.w * r.h {
+        let at = i * r.ch
+        pixels.push(r.data[at])
+        pixels.push(r.data[at + (if r.ch == 3 { 1 } else { 0 })])
+        pixels.push(r.data[at + (if r.ch == 3 { 2 } else { 0 })])
+        pixels.push(255)
+    }
+    image.Image { w: r.w.to_u32(), h: r.h.to_u32(), pixels }
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u64) {
+    out.push((v >> 24).to_u8())
+    out.push((v >> 16).to_u8())
+    out.push((v >> 8).to_u8())
+    out.push(v.to_u8())
+}
+
+priv fn push_le(mut out: Vec<u8>, v: u64, n: u64) {
+    for i in 0..n { out.push((v >> (i * 8)).to_u8()) }
+}
+
+priv fn push_slice(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_bytes(bytes)
+}
+
+pub fn encode_png(r: Raster) -> Vec<u8> fails { image.Error } {
+    let png = image.png_encode(to_image(r))?
+    let per_metre = (r.dpi * 10000 + 127) / 254
+    let chunk: Vec<u8> = std.bytes.of_str("pHYs")
+    push_be32(mut chunk, per_metre)
+    push_be32(mut chunk, per_metre)
+    chunk.push(1)
+    // Signature (8) and IHDR (25) come first; pHYs must stand before the pixel data.
+    let out: Vec<u8> = Vec.with_capacity<u8>(png.len() + 21)
+    push_slice(mut out, png.view_of()[0..33])
+    push_be32(mut out, 9)
+    push_slice(mut out, chunk)
+    push_be32(mut out, std.hash.crc32(chunk).to_u64())
+    push_slice(mut out, png.view_of()[33..])
+    out
+}
+
+pub fn encode_jpeg(r: Raster) -> Vec<u8> fails { image.Error } {
+    let jpg = image.jpeg_encode_420(to_image(r), JPEG_QUALITY)?
+    let has_jfif = jpg.len() > 18 && jpg.view_of()[6..10].eq(b"JFIF"[..])
+    if has_jfif {
+        jpg[13] = 1
+        jpg[14] = (r.dpi >> 8).to_u8()
+        jpg[15] = r.dpi.to_u8()
+        jpg[16] = (r.dpi >> 8).to_u8()
+        jpg[17] = r.dpi.to_u8()
+    }
+    jpg
+}
+
+pub fn encode_tiff(r: Raster) -> Vec<u8> {
+    let strip = std.compress.deflate.deflate_zlib(r.data)
+    let out: Vec<u8> = std.bytes.of_str("II")
+    push_le(mut out, 42, 2)
+    // Header, resolution as one fraction, bits per sample, then the pixels.
+    let res_at: u64 = 8
+    let bits_at: u64 = 16
+    let strip_at: u64 = 22
+    let ifd = strip_at + strip.len() + strip.len() % 2
+    push_le(mut out, ifd, 4)
+    push_le(mut out, r.dpi, 4)
+    push_le(mut out, 1, 4)
+    for _ in 0..3u64 { push_le(mut out, 8, 2) }
+    push_slice(mut out, strip)
+    if strip.len() % 2 == 1 { out.push(0) }
+    let bits = if r.ch == 3 { bits_at } else { 8 }
+    // tag, type (3 short, 4 long, 5 fraction), count, value
+    let tags: [[u64; 4]; 12] = [
+        [256, 4, 1, r.w],
+        [257, 4, 1, r.h],
+        [258, 3, r.ch, bits],
+        [259, 3, 1, 8],
+        [262, 3, 1, if r.ch == 3 { 2 } else { 1 }],
+        [273, 4, 1, strip_at],
+        [277, 3, 1, r.ch],
+        [278, 4, 1, r.h],
+        [279, 4, 1, strip.len()],
+        [282, 5, 1, res_at],
+        [283, 5, 1, res_at],
+        [296, 3, 1, 2],
+    ]
+    push_le(mut out, tags.len(), 2)
+    for t in tags {
+        push_le(mut out, t[0], 2)
+        push_le(mut out, t[1], 2)
+        push_le(mut out, t[2], 4)
+        push_le(mut out, t[3], 4)
+    }
+    push_le(mut out, 0, 4)
+    out
+}
+
+/// One bit per pixel, most significant first, each row starting on a new byte; 1 is white.
+pub fn pack_bits(r: Raster) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>((r.w + 7) / 8 * r.h)
+    for y in 0..r.h {
+        let x: u64 = 0
+        while x < r.w {
+            let byte: u64 = 0
+            for bit in 0..8u64 {
+                let white = x + bit >= r.w || r.data[(y * r.w + x + bit) * r.ch] >= 128
+                byte = (byte << 1) | (if white { 1 } else { 0 })
+            }
+            out.push(byte.to_u8())
+            x += 8
+        }
+    }
+    out
+}
+
+/// Points with two decimals: `px` pixels at `dpi`.
+priv fn points(px: u64, dpi: u64) -> str {
+    let hundredths = (px * 7200 + dpi / 2) / dpi
+    let frac = hundredths % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "${hundredths / 100}.$pad$frac"
+}
+
+/// Builds a PDF one scanned page at a time.
+pub struct PdfWriter {
+    out: Vec<u8>
+    /// Byte offset of each object; object numbers start at 1.
+    offsets: Vec<u64>
+    pages: u64 = 0
+}
+
+pub fn PdfWriter.new() -> PdfWriter {
+    // Objects 1 and 2 are the catalog and the page list, written last.
+    let out: Vec<u8> = std.bytes.of_str("%PDF-1.4\n%")
+    push_slice(mut out, [0xe2, 0xe3, 0xcf, 0xd3, 0x0a])
+    PdfWriter { out, offsets: [0, 0] }
+}
+
+priv fn say(mut w: PdfWriter, s: str) { push_slice(mut w.out, s) }
+
+priv fn begin_object(mut w: PdfWriter) -> u64 {
+    w.offsets.push(w.out.len())
+    let id = w.offsets.len()
+    say(mut w, "$id 0 obj\n")
+    id
+}
+
+pub fn PdfWriter.add(mut w: PdfWriter, r: Raster, mode: ColorMode) fails { image.Error } {
+    let (body, filter, space, bits) = if mode is .Lineart {
+        (std.compress.deflate.deflate_zlib(pack_bits(r)), "FlateDecode", "DeviceGray", 1u64)
+    } else {
+        // The encoder always writes three components, so gray pages are declared RGB too.
+        (encode_jpeg(r)?, "DCTDecode", "DeviceRGB", 8u64)
+    }
+    let img = begin_object(mut w)
+    say(mut w, "<< /Type /XObject /Subtype /Image /Width ${r.w} /Height ${r.h} ")
+    say(mut w, "/ColorSpace /$space /BitsPerComponent $bits /Filter /$filter ")
+    say(mut w, "/Length ${body.len()} >>\nstream\n")
+    push_slice(mut w.out, body)
+    say(mut w, "\nendstream\nendobj\n")
+    let pw = points(r.w, r.dpi)
+    let ph = points(r.h, r.dpi)
+    let draw = "q $pw 0 0 $ph 0 0 cm /Im0 Do Q"
+    let content = begin_object(mut w)
+    say(mut w, "<< /Length ${draw.len()} >>\nstream\n$draw\nendstream\nendobj\n")
+    let _ = begin_object(mut w)
+    say(mut w, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $pw $ph] ")
+    say(mut w, "/Resources << /XObject << /Im0 $img 0 R >> >> /Contents $content 0 R >>\nendobj\n")
+    w.pages += 1
+}
+
+pub fn PdfWriter.finish(move w: PdfWriter) -> Vec<u8> {
+    w.offsets[0] = w.out.len()
+    say(mut w, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    w.offsets[1] = w.out.len()
+    say(mut w, "2 0 obj\n<< /Type /Pages /Count ${w.pages} /Kids [")
+    // Each page wrote three objects, the page itself last.
+    for i in 0..w.pages { say(mut w, " ${i * 3 + 5} 0 R") }
+    say(mut w, " ] >>\nendobj\n")
+    let xref = w.out.len()
+    let n = w.offsets.len() + 1
+    say(mut w, "xref\n0 $n\n0000000000 65535 f \n")
+    for i in 0..w.offsets.len() {
+        let digits = "${w.offsets[i]}"
+        for _ in digits.len()..10u64 { w.out.push('0') }
+        say(mut w, digits)
+        say(mut w, " 00000 n \n")
+    }
+    say(mut w, "trailer\n<< /Size $n /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    w.out
+}
+
+/// Where the extension's dot is, looking only at the file name.
+priv fn dot_of(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { return .None }
+        if c == '.' { return .Some(i) }
+    }
+    .None
+}
+
+/// The name for page `ix` of `total` when every page becomes its own file.
+pub fn numbered(path: str, ix: u64, total: u64) -> str {
+    if total <= 1 { return path.clone() }
+    match dot_of(path) {
+        .Some(d) => {
+            let stem: view str = path[..d]
+            let ext: view str = path[d..]
+            "$stem-${ix + 1}$ext"
+        }
+        .None => "$path-${ix + 1}"
+    }
+}
+
+/// `path` with the format's extension, unless it already has one that fits.
+pub fn with_ext(path: str, f: Format) -> str {
+    if dot_of(path) is .Some(d) {
+        let ext: view str = path[d + 1..]
+        let fits = std.text.eq_ignore_ascii_case(ext, f.ext())
+            || (f is .Jpeg && std.text.eq_ignore_ascii_case(ext, "jpeg"))
+            || (f is .Tiff && std.text.eq_ignore_ascii_case(ext, "tif"))
+        if fits { return path.clone() }
+    }
+    "$path.${f.ext()}"
+}

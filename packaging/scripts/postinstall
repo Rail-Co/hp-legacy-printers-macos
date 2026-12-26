@@ -2,7 +2,8 @@
 # Runs as root after the payload is installed.
 #  1. restart cupsd so the new drivers are visible without a reboot
 #  2. point existing HPLIP queues at the freshly installed PPDs
-#  3. create a queue for every connected HP USB printer we have a driver for
+#  3. keep the scanner app that runs on this Mac
+#  4. create a queue for every connected HP USB printer we have a driver for
 #     and that has no queue yet
 log() { echo "hplip-postinstall: $*"; }   # ends up in /var/log/install.log
 
@@ -32,7 +33,17 @@ for q in $(/usr/bin/lpstat -e 2>/dev/null); do
     fi
 done
 
-# 3. Set up connected HP USB printers. USB can take a moment after the restart.
+# 3. Platen needs Apple Silicon and macOS 15; HP Scan runs everywhere else.
+major=$(/usr/bin/sw_vers -productVersion | cut -d. -f1)
+if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] && [ "$major" -ge 15 ]; then
+    log "installing Platen, removing HP Scan"
+    rm -rf "/Applications/HP Scan.app"
+else
+    log "this Mac cannot run Platen, keeping HP Scan"
+    rm -rf /Applications/Platen.app
+fi
+
+# 4. Set up connected HP USB printers. USB can take a moment after the restart.
 devices=""
 for try in 1 2 3; do
     devices=$(/usr/sbin/lpinfo -l --include-schemes usb -v 2>/dev/null)

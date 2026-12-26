@@ -1,0 +1,280 @@
+/// What the window shows and how it reacts. Nothing here touches the scanner, the disk or the
+/// GPU: `update` leaves a `Request` behind and `main.blood` carries it out.
+namespace scanapp
+
+pub struct Device { id: str, name: str }
+
+/// A scanned page. Edits are only noted here; the scan on disk stays as it arrived.
+@derive(Copy)
+pub struct Page {
+    id: u64
+    /// `h` is the number of rows that really arrived.
+    hdr: ScanHeader
+    mode: ColorMode
+    paper: Paper
+    /// Quarter turns clockwise.
+    turns: u64 = 0
+    cleaned: bool = false
+    levels: Levels = Levels {}
+    /// The picture on the GPU and its size in pixels.
+    tex: ui.ImageId = ui.ImageId.none()
+    tw: u64 = 0
+    th: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    Scanning
+    /// The scan was stopped, but the scanner has not finished yet.
+    Stopping
+    Saving
+}
+
+/// The page that is being scanned right now.
+@derive(Copy)
+pub struct Live {
+    tex: ui.ImageId = ui.ImageId.none()
+    tw: u64 = 0
+    th: u64 = 0
+    rows: u64 = 0
+    /// Where the lamp is drawn while no rows have arrived, 0 to 1. Warming up can take 20 s.
+    sweep: f32 = 0.0
+}
+
+pub struct Notice { text: str, bad: bool, can_reveal: bool = false }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    ToggleDevices
+    PickDevice(u64)
+    FindDevices
+    SetColor(ColorMode)
+    SetDpi(u64)
+    SetPaper(Paper)
+    SetFormat(Format)
+    Scan
+    Cancel
+    Select(u64)
+    Step(bool)
+    Turn(u64)
+    MoveUp
+    MoveDown
+    Delete
+    Clean
+    Zoom
+    Save
+    Reveal
+    Dismiss
+    CloseAnyway
+}
+
+@derive(Copy, Eq, Show)
+pub enum Request {
+    Search
+    StartScan
+    StopScan
+    /// Build the on-screen picture of the page with this id again.
+    Redraw(u64)
+    Drop(u64)
+    SaveAs
+    ShowFile
+}
+
+pub struct State {
+    devices: Vec<Device> = []
+    device: u64 = 0
+    searching: bool = true
+    menu_open: bool = false
+    color: ColorMode = .Color
+    dpi: u64 = 300
+    paper: Paper = .A4
+    format: Format = .Pdf
+    phase: Phase = .Idle
+    live: Live = Live {}
+    pages: Vec<Page> = []
+    sel: u64 = 0
+    /// Fill the canvas width and scroll, instead of showing the whole page.
+    zoomed: bool = false
+    notice: Option<Notice> = .None
+    unsaved: bool = false
+    /// The window was asked to close while pages would be lost.
+    confirm_close: bool = false
+    quit: bool = false
+    saved_path: str = ""
+    requests: Vec<Request> = [.Search]
+}
+
+pub fn State.can_scan(s: State) -> bool { s.phase is .Idle && s.device < s.devices.len() }
+
+pub fn take_requests(mut s: State) -> Vec<Request> { std.mem.replace(mut s.requests, []) }
+
+priv fn redraw_selected(mut s: State) {
+    s.unsaved = true
+    s.requests.push(.Redraw(s.pages[s.sel].id))
+}
+
+priv fn swap_pages(mut s: State, a: u64, b: u64) {
+    let p = s.pages[a]
+    s.pages[a] = s.pages[b]
+    s.pages[b] = p
+    s.sel = b
+    s.unsaved = true
+}
+
+pub fn update(mut s: State, msg: Msg) {
+    let idle = s.phase is .Idle
+    let has_page = s.sel < s.pages.len()
+    match msg {
+        .ToggleDevices => if idle && s.devices.len() > 0 { s.menu_open = !s.menu_open }
+        .PickDevice(i) => {
+            if idle && i < s.devices.len() { s.device = i }
+            s.menu_open = false
+        }
+        .FindDevices => if idle && !s.searching {
+            s.searching = true
+            s.menu_open = false
+            s.notice = .None
+            s.requests.push(.Search)
+        }
+        .SetColor(m) => if idle { s.color = m }
+        .SetDpi(d) => if idle { s.dpi = d }
+        .SetPaper(p) => if idle { s.paper = p }
+        .SetFormat(f) => s.format = f
+        .Scan => if s.can_scan() {
+            s.phase = .Scanning
+            s.live = Live { tex: s.live.tex }
+            s.menu_open = false
+            s.notice = .None
+            s.requests.push(.StartScan)
+        }
+        .Cancel => if s.phase is .Scanning {
+            s.phase = .Stopping
+            s.requests.push(.StopScan)
+        }
+        .Select(i) => if idle && i < s.pages.len() { s.sel = i }
+        .Step(down) => if idle && has_page {
+            if down && s.sel + 1 < s.pages.len() { s.sel += 1 }
+            if !down && s.sel > 0 { s.sel -= 1 }
+        }
+        .Turn(n) => if idle && has_page {
+            s.pages[s.sel].turns = (s.pages[s.sel].turns + n) % 4
+            redraw_selected(mut s)
+        }
+        .MoveUp => if idle && has_page && s.sel > 0 { swap_pages(mut s, s.sel, s.sel - 1) }
+        .MoveDown => if idle && s.sel + 1 < s.pages.len() { swap_pages(mut s, s.sel, s.sel + 1) }
+        .Delete => if idle && has_page {
+            s.requests.push(.Drop(s.pages[s.sel].id))
+            // `has_page` already checked the index, so nothing can be missing here.
+            let _ = try s.pages.remove(s.sel)
+            if s.sel > 0 && s.sel >= s.pages.len() { s.sel -= 1 }
+            s.unsaved = !s.pages.is_empty()
+        }
+        .Clean => if idle && has_page {
+            s.pages[s.sel].cleaned = !s.pages[s.sel].cleaned
+            redraw_selected(mut s)
+        }
+        .Zoom => s.zoomed = !s.zoomed
+        .Save => if idle && has_page {
+            s.confirm_close = false
+            s.requests.push(.SaveAs)
+        }
+        .Reveal => if !s.saved_path.is_empty() { s.requests.push(.ShowFile) }
+        .Dismiss => {
+            s.notice = .None
+            s.menu_open = false
+            s.confirm_close = false
+        }
+        .CloseAnyway => s.quit = true
+    }
+}
+
+/// The user wants to close the window. True if it may close now.
+pub fn close_asked(mut s: State) -> bool {
+    if s.unsaved && !s.pages.is_empty() && !s.quit { s.confirm_close = true }
+    !s.confirm_close || s.quit
+}
+
+pub fn devices_found(mut s: State, move found: Vec<Device>) {
+    let before = if s.device < s.devices.len() { s.devices[s.device].id.clone() } else { "" }
+    s.searching = false
+    s.device = 0
+    for i in 0..found.len() {
+        if found[i].id == before { s.device = i }
+    }
+    s.devices = found
+}
+
+pub fn page_arrived(mut s: State, p: Page) {
+    s.phase = .Idle
+    s.pages.push(p)
+    s.sel = s.pages.len() - 1
+    s.zoomed = false
+    s.unsaved = true
+    s.requests.push(.Redraw(p.id))
+}
+
+pub fn say_problem(mut s: State, move text: str) {
+    s.phase = .Idle
+    s.notice = .Some(Notice { text, bad: true })
+}
+
+/// `code` is the helper's exit status; every helper uses the same ones.
+pub fn scan_failed(mut s: State, code: u64) {
+    say_problem(mut s, match code {
+        2 => "The scanner driver is missing or damaged. Install this app again."
+        3 => "No answer from the scanner. Check that it is switched on and connected by USB, then try again."
+        4 => "The scanner is busy. Wait until it stops moving, then try again."
+        5 => "The scanner sent no picture. Switch it off and on, then try again."
+        6 => "The scan could not be stored. Check that the disk has free space."
+        _ => "The scan stopped unexpectedly. Try again."
+    })
+}
+
+pub fn scan_stopped(mut s: State) { s.phase = .Idle }
+
+pub fn saved(mut s: State, path: str) {
+    s.phase = .Idle
+    s.saved_path = path.clone()
+    s.unsaved = false
+    s.notice = .Some(Notice { text: "Saved ${file_name(path)}", bad: false, can_reveal: true })
+}
+
+pub fn file_name(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { at = i + 1 }
+    }
+    let tail: view str = path[at..]
+    tail.to_owned()
+}
+
+/// The largest size with the shape of `w` by `h` that fits in `max_w` by `max_h`.
+pub fn fit(w: f32, h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 { return (0.0, 0.0) }
+    let k = std.num.min<f32>(max_w / w, max_h / h)
+    (w * k, h * k)
+}
+
+/// `Hewlett-Packard DeskJet_2130_series` is what the driver says; people say `HP DeskJet 2130`.
+priv fn friendly(name: str) -> str {
+    let n = name.replace("_", " ").replace("Hewlett-Packard", "HP")
+    if n.ends_with(" series") {
+        let cut: view str = n[..n.len() - 7]
+        return cut.to_owned()
+    }
+    n
+}
+
+/// Reads the `id<TAB>name` lines a helper prints for `-L`.
+pub fn parse_devices(out: str) -> Vec<Device> {
+    let found: Vec<Device> = []
+    for line in out.lines() {
+        let parts = line.split("\t")
+        if parts.len() == 2 && !parts[0].is_empty() {
+            found.push(Device { id: parts[0].clone(), name: friendly(parts[1].trim()) })
+        }
+    }
+    found
+}

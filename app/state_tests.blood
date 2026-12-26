@@ -1,0 +1,218 @@
+namespace scanapp
+
+priv fn page(id: u64) -> Page {
+    Page { id, hdr: ScanHeader { w: 100, h: 200, ch: 3, dpi: 100 }, mode: .Color, paper: .Glass }
+}
+
+priv fn ready() -> State {
+    let s = State {}
+    devices_found(mut s, [Device { id: "hpaio:/usb/DeskJet_2130", name: "HP DeskJet 2130" }])
+    // A new app starts by looking for scanners.
+    let _ = take_requests(mut s)
+    s
+}
+
+priv fn with_pages(n: u64) -> State {
+    let s = ready()
+    for i in 0..n { page_arrived(mut s, page(i + 1)) }
+    let _ = take_requests(mut s)
+    s
+}
+
+priv fn ids(s: State) -> Vec<u64> { [p.id for p in s.pages] }
+
+test "the first scanner found is selected" {
+    let s = ready()
+    assert s.device == 0 && !s.searching && s.can_scan()
+}
+
+test "searching again keeps the scanner that was chosen" {
+    let s = State {}
+    let a = Device { id: "a", name: "A" }
+    let b = Device { id: "b", name: "B" }
+    devices_found(mut s, [a.clone(), b.clone()])
+    update(mut s, .PickDevice(1))
+    devices_found(mut s, [b, a])
+    assert s.devices[s.device].id == "b"
+}
+
+test "without a scanner the Scan button does nothing" {
+    let s = State {}
+    devices_found(mut s, [])
+    let _ = take_requests(mut s)
+    update(mut s, .Scan)
+    assert take_requests(mut s).is_empty() && s.phase is .Idle
+}
+
+test "Scan asks for one scan with the chosen settings" {
+    let s = ready()
+    update(mut s, .SetColor(.Gray))
+    update(mut s, .SetDpi(600))
+    update(mut s, .Scan)
+    assert take_requests(mut s) == [.StartScan]
+    assert s.phase is .Scanning && s.color is .Gray && s.dpi == 600
+    // A second press while the scanner moves is ignored.
+    update(mut s, .Scan)
+    assert take_requests(mut s).is_empty()
+}
+
+test "settings cannot change under a running scan" {
+    let s = ready()
+    update(mut s, .Scan)
+    update(mut s, .SetDpi(75))
+    assert s.dpi == 300
+}
+
+test "a finished scan is shown in the app and nothing is saved yet" {
+    let s = ready()
+    update(mut s, .Scan)
+    let _ = take_requests(mut s)
+    page_arrived(mut s, page(7))
+    assert s.phase is .Idle && s.pages.len() == 1 && s.sel == 0
+    assert take_requests(mut s) == [.Redraw(7)]
+    assert s.unsaved
+}
+
+test "a new page goes last and is selected" {
+    let s = with_pages(2)
+    update(mut s, .Select(0))
+    page_arrived(mut s, page(3))
+    assert ids(s) == [1, 2, 3] && s.sel == 2
+}
+
+test "a failed scan says what to do and keeps earlier pages" {
+    let s = with_pages(1)
+    update(mut s, .Scan)
+    scan_failed(mut s, 3)
+    assert s.phase is .Idle && s.pages.len() == 1
+    let .Some(n) = s.notice else { fail std.NotFound {} }
+    assert n.bad && n.text.contains("switched on")
+}
+
+test "cancelling stops the scanner without an error" {
+    let s = ready()
+    update(mut s, .Scan)
+    let _ = take_requests(mut s)
+    update(mut s, .Cancel)
+    assert take_requests(mut s) == [.StopScan]
+    // The scanner still has to bring its lamp home before it can scan again.
+    assert s.phase is .Stopping && !s.can_scan()
+    scan_stopped(mut s)
+    assert s.phase is .Idle && s.notice is .None && s.can_scan()
+}
+
+test "pages can be reordered and the selection follows" {
+    let s = with_pages(3)
+    update(mut s, .Select(2))
+    update(mut s, .MoveUp)
+    assert ids(s) == [1, 3, 2] && s.sel == 1
+    update(mut s, .MoveUp)
+    update(mut s, .MoveUp)
+    assert ids(s) == [3, 1, 2] && s.sel == 0
+    update(mut s, .MoveDown)
+    assert ids(s) == [1, 3, 2] && s.sel == 1
+}
+
+test "deleting the last page selects the one before it" {
+    let s = with_pages(3)
+    update(mut s, .Delete)
+    assert ids(s) == [1, 2] && s.sel == 1
+    assert take_requests(mut s) == [.Drop(3)]
+    update(mut s, .Delete)
+    update(mut s, .Delete)
+    update(mut s, .Delete)
+    assert s.pages.is_empty() && s.sel == 0 && !s.unsaved
+}
+
+test "turning left undoes turning right" {
+    let s = with_pages(1)
+    update(mut s, .Turn(1))
+    assert s.pages[0].turns == 1
+    assert take_requests(mut s) == [.Redraw(1)]
+    update(mut s, .Turn(3))
+    assert s.pages[0].turns == 0
+}
+
+test "Save needs a page and is ignored during a scan" {
+    let s = ready()
+    let _ = take_requests(mut s)
+    update(mut s, .Save)
+    assert take_requests(mut s).is_empty()
+    page_arrived(mut s, page(1))
+    let _ = take_requests(mut s)
+    update(mut s, .Save)
+    assert take_requests(mut s) == [.SaveAs]
+}
+
+test "after saving, the app offers to show the file" {
+    let s = with_pages(2)
+    saved(mut s, "/Users/me/Documents/Scan.pdf")
+    let .Some(n) = s.notice else { fail std.NotFound {} }
+    assert !n.bad && n.text == "Saved Scan.pdf" && !s.unsaved
+    update(mut s, .Reveal)
+    assert take_requests(mut s) == [.ShowFile]
+}
+
+test "random clicking never breaks the page list" (seed: u64) {
+    let s = with_pages(3)
+    let x = seed * 7919 + 13
+    let next: u64 = 4
+    for _ in 0..200u64 {
+        x = (x * 1103 + 12345) % 1000003
+        match x % 9 {
+            0 => update(mut s, .Select(x % 7))
+            1 => update(mut s, .MoveUp)
+            2 => update(mut s, .MoveDown)
+            3 => update(mut s, .Delete)
+            4 => update(mut s, .Turn(x % 4))
+            5 => { update(mut s, .Scan); page_arrived(mut s, page(next)); next += 1 }
+            6 => update(mut s, .Clean)
+            7 => { update(mut s, .Cancel); if s.phase is .Stopping { scan_stopped(mut s) } }
+            _ => update(mut s, .Save)
+        }
+        assert s.pages.is_empty() || s.sel < s.pages.len()
+        let seen: Set<u64> = Set.new()
+        for p in s.pages { assert seen.insert(p.id) }
+    }
+}
+
+test "the page fits the canvas without changing its shape" {
+    let (w, h) = fit(1000.0, 2000.0, 500.0, 500.0)
+    assert w == 250.0 && h == 500.0
+    let (w2, h2) = fit(2000.0, 1000.0, 500.0, 500.0)
+    assert w2 == 500.0 && h2 == 250.0
+}
+
+test "helper output becomes a device list" {
+    let out = "hpaio:/usb/DeskJet_2130_series?serial=X\tHewlett-Packard DeskJet_2130_series\nescl:1\tHP ENVY 5540\n\nbroken line\n"
+    let ds = parse_devices(out)
+    assert ds.len() == 2
+    assert ds[0].id == "hpaio:/usb/DeskJet_2130_series?serial=X"
+    assert ds[0].name == "HP DeskJet 2130"
+    assert ds[1].name == "HP ENVY 5540"
+}
+
+test "closing with unsaved pages asks first" {
+    let s = with_pages(2)
+    assert !close_asked(mut s) && s.confirm_close
+    update(mut s, .Dismiss)
+    assert !s.confirm_close && !s.quit && s.pages.len() == 2
+    assert !close_asked(mut s)
+    update(mut s, .CloseAnyway)
+    assert s.quit
+}
+
+test "closing is immediate when nothing would be lost" {
+    let s = ready()
+    assert close_asked(mut s)
+    let t = with_pages(1)
+    saved(mut t, "/a/Scan.pdf")
+    assert close_asked(mut t)
+}
+
+test "saving from the close question keeps the window open" {
+    let s = with_pages(1)
+    let _ = close_asked(mut s)
+    update(mut s, .Save)
+    assert !s.confirm_close && !s.quit && take_requests(mut s) == [.SaveAs]
+}

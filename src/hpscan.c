@@ -6,6 +6,10 @@
  * via ImageIO / CoreGraphics.
  *
  *   hpscan [-d device] [-r dpi] [-m Color|Gray|Lineart] [-L] [-b backend.so] out.{png,jpg,tiff,pdf}
+ *
+ * With -S FILE it writes no picture but streams 8-bit rows to FILE as they arrive, for the
+ * scanner app: one text line "SCAN1 width height channels dpi" padded to 64 bytes, then the
+ * rows. If FILE.stop appears, the scan is cancelled (exit status 7).
  */
 #include <dlfcn.h>
 #include <getopt.h>
@@ -183,10 +187,74 @@ static int write_image(const char *path, const SANE_Parameters *p, unsigned char
     return ok;
 }
 
+/* ---- streaming for the app (-S) ---- */
+static int stop_asked(const char *path)
+{
+    char name[4096];
+    snprintf(name, sizeof name, "%s.stop", path);
+    return access(name, F_OK) == 0;
+}
+
+/* Bed height in pixels, for scanners that only know the line count at the end. */
+static int bed_lines(SANE_Handle h, int dpi)
+{
+    int o = find_option(h, SANE_NAME_SCAN_BR_Y);
+    const SANE_Option_Descriptor *d = o < 0 ? NULL : be.get_opt(h, o);
+    if (!d || d->constraint_type != SANE_CONSTRAINT_RANGE) return dpi * 1169 / 100;
+    double max = d->type == SANE_TYPE_FIXED ? SANE_UNFIX(d->constraint.range->max) : d->constraint.range->max;
+    return d->unit == SANE_UNIT_MM ? (int)(max / 25.4 * dpi) : (int)max;
+}
+
+static int stream_scan(SANE_Handle h, const char *path, int dpi)
+{
+    SANE_Parameters p;
+    if (be.params(h, &p) != SANE_STATUS_GOOD || p.pixels_per_line <= 0 || p.bytes_per_line <= 0) return 5;
+    if (p.depth != 1 && p.depth != 8) { fprintf(stderr, "hpscan: unexpected depth %d\n", p.depth); return 5; }
+    size_t bpl = p.bytes_per_line, w = p.pixels_per_line;
+    int ch = p.format == SANE_FRAME_GRAY ? 1 : 3;
+    size_t row_len = w * ch;
+    if (bpl < (p.depth == 1 ? (w + 7) / 8 : row_len)) return 5;
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { perror("hpscan"); return 6; }
+    int lines = p.lines > 0 ? p.lines : bed_lines(h, dpi);
+    char head[65];
+    int n = snprintf(head, sizeof head, "SCAN1 %zu %d %d %d", w, lines, ch, dpi);
+    memset(head + n, ' ', 64 - n);
+    head[63] = '\n';
+    int rc = fwrite(head, 1, 64, f) == 64 && fflush(f) == 0 ? 0 : 6;
+
+    unsigned char *line = malloc(bpl), *row = malloc(row_len), chunk[32768];
+    size_t have = 0, rows = 0;
+    while (rc == 0) {
+        if (stop_asked(path)) { rc = 7; break; }
+        SANE_Int got = 0;
+        SANE_Status st = be.read(h, chunk, sizeof chunk, &got);
+        for (SANE_Int i = 0; i < got && rc == 0; ) {
+            size_t take = bpl - have < (size_t)(got - i) ? bpl - have : (size_t)(got - i);
+            memcpy(line + have, chunk + i, take);
+            have += take; i += take;
+            if (have < bpl) break;
+            have = 0; rows++;
+            if (p.depth == 1)       /* SANE lineart: 1 = black */
+                for (size_t x = 0; x < w; x++) row[x] = (line[x / 8] & (0x80 >> (x % 8))) ? 0 : 255;
+            if (fwrite(p.depth == 1 ? row : line, 1, row_len, f) != row_len) rc = 6;
+        }
+        if (rc == 0 && got > 0 && fflush(f) != 0) rc = 6;
+        if (st == SANE_STATUS_EOF) break;
+        if (st != SANE_STATUS_GOOD) { fprintf(stderr, "hpscan: read error %d\n", st); rc = 5; }
+    }
+    free(line); free(row);
+    if (fclose(f) != 0 && rc == 0) rc = 6;
+    if (rc == 0 && rows == 0) rc = 5;
+    fprintf(stderr, "hpscan: streamed %zu rows (status %d)\n", rows, rc);
+    return rc;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
-        "usage: hpscan [-L|-R] [-d device] [-r dpi] [-m Color|Gray|Lineart] [-b backend] OUTPUT\n"
+        "usage: hpscan [-L|-R] [-d device] [-r dpi] [-m Color|Gray|Lineart] [-b backend] OUTPUT | -S FILE\n"
         "  OUTPUT extension picks the format: .png .jpg .tiff .pdf\n"
         "  -L  list scanners and exit\n"
         "  -R  list supported resolutions and exit\n");
@@ -196,10 +264,10 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *backend = getenv("HPSCAN_BACKEND") ? getenv("HPSCAN_BACKEND") : DEFAULT_BACKEND;
-    const char *device = NULL, *mode = "Color";
+    const char *device = NULL, *mode = "Color", *stream = NULL;
     int dpi = 300, list = 0, show_res = 0, c;
 
-    while ((c = getopt(argc, argv, "LRd:r:m:b:h")) != -1) {
+    while ((c = getopt(argc, argv, "LRd:r:m:b:S:h")) != -1) {
         switch (c) {
         case 'L': list = 1; break;
         case 'R': show_res = 1; break;
@@ -207,10 +275,11 @@ int main(int argc, char **argv)
         case 'r': dpi = atoi(optarg); break;
         case 'm': mode = optarg; break;
         case 'b': backend = optarg; break;
+        case 'S': stream = optarg; break;
         default: usage();
         }
     }
-    if (!list && !show_res && optind != argc - 1) usage();
+    if (!list && !show_res && optind != argc - (stream ? 0 : 1)) usage();
 
     void *h = dlopen(backend, RTLD_NOW | RTLD_LOCAL);
     if (!h) { fprintf(stderr, "hpscan: %s\n", dlerror()); return 2; }
@@ -262,6 +331,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "hpscan: scanning %s at %d dpi (%s)...\n", device, dpi, mode);
         st = be.start(sh);
         if (st == SANE_STATUS_GOOD) break;
+        if (stream && stop_asked(stream)) { be.cancel(sh); be.close(sh); be.exit(); return 7; }
         if (st == SANE_STATUS_NO_DOCS || waited >= max_wait) {
             fprintf(stderr, "hpscan: start failed: %s\n",
                     st == SANE_STATUS_NO_DOCS ? "no document" : "scanner busy or not responding");
@@ -274,6 +344,14 @@ int main(int argc, char **argv)
         if (be.open(device, &sh) != SANE_STATUS_GOOD) {
             fprintf(stderr, "hpscan: lost connection to %s\n", device); be.exit(); return 3;
         }
+    }
+
+    if (stream) {
+        int rc = stream_scan(sh, stream, dpi);
+        be.cancel(sh);
+        be.close(sh);
+        be.exit();
+        return rc;
     }
 
     SANE_Parameters p;

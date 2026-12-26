@@ -1,31 +1,416 @@
+/// Opens the window, carries out what `update` asks for, and follows running jobs.
 namespace scanapp
 
-@derive(Copy, Eq) enum Msg { Add }
-@derive(Copy) struct State { count: u64 = 0 }
+pub const TITLE: str = "Platen"
 
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
-        v.text("count", "Windows spike: ${s.count}", ui.StyleId.none())
-        v.button("add", "Scan", .Add)
+extern service PlatformSys {
+    fn exe_path(mut out: [u8]) -> u64 = "scanapp_exe_path"
+    fn set_icon() = "scanapp_set_icon"
+}
+
+priv fn exe_path() -> str needs { PlatformSys } {
+    let room: Vec<u8> = Vec.filled<u8>(4096, 0)
+    let n = PlatformSys.exe_path(mut room)
+    std.text.from_utf8_lossy(room.view_of()[0..n])
+}
+
+/// A save in progress; one page is written per turn so the window keeps answering.
+struct SaveJob { path: str, format: Format, ix: u64 = 0, pdf: PdfWriter }
+
+/// Everything that lives outside `State`: jobs, files and full pictures.
+linear struct Backstage {
+    helper: Helper
+    dir: str
+    search: Option<Search> = .None
+    scan: Option<ScanJob> = .None
+    /// Settings of the running scan.
+    mode: ColorMode = .Color
+    paper: Paper = .A4
+    previews: Map<u64, Preview>
+    /// GPU pictures by page, so a deleted page gives its memory back.
+    pictures: Map<u64, ui.ImageId>
+    next_id: u64 = 1
+    /// When a scan that was asked to stop is ended by force.
+    stop_by: u64 = 0
+    saving: Option<SaveJob> = .None
+}
+
+priv fn raw_path(dir: str, id: u64) -> str { std.path.join(dir, "page-$id.raw") }
+
+/// The helper for this system: HP's driver tool on a Mac, the WIA helper beside the app on Windows.
+priv fn find_helper(args: [str]) -> Helper needs { std.sys.Env, PlatformSys } {
+    let me = exe_path()
+    if (args.any { a => a == "--demo" }) { return Helper { program: me, first: ["--sim-helper"] } }
+    if std.sys.Env.var("SCANAPP_HELPER") is .Some(p) { return Helper { program: p.clone() } }
+    if std.os.target() is .Windows {
+        let dir = std.path.parent(me) ?? "."
+        return Helper { program: std.path.join(dir, "platen-wia.exe") }
+    }
+    Helper { program: "/Library/Printers/HPLIP/bin/hpscan" }
+}
+
+/// Uploads the picture of the page with this id, with its crop, cleaning and turns applied.
+priv fn redraw(mut s: State, mut b: Backstage, id: u64, mut sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(pv) = b.previews.get_view(id) else { return }
+    for i in 0..s.pages.len() {
+        if s.pages[i].id != id { continue }
+        let p = s.pages[i]
+        let lv = if p.cleaned { p.levels } else { Levels {} }
+        let (w, h, rgba) = pv.shown(p.paper, lv, p.turns)
+        let tex = sh.replace_image(p.tex, rgba, w, h)
+        s.pages[i].tex = tex
+        b.pictures.insert(id, tex)
+        s.pages[i].tw = w
+        s.pages[i].th = h
     }
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg { .Add => s.count += 1 }
+priv fn default_name() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let now = std.time.local(t) catch { _ => std.time.utc(t) }
+    let stamp = std.time.format_civil(now, "%Y-%m-%d %H.%M")
+    "Scan $stamp"
+}
+
+priv fn begin_save(mut s: State, mut b: Backstage)
+    needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs }
+{
+    let f = s.format
+    let opts = ui.desktop.SaveFileOptions {
+        title: .Some(if s.pages.len() > 1 { "Save pages" } else { "Save page" })
+        default_name: .Some(with_ext(default_name(), f))
+        allowed_extensions: [f.ext()]
+    }
+    let picked = ui.desktop.save_file(opts) catch {
+        _ => {
+            say_problem(mut s, "The save window could not be opened. Try again.")
+            return
+        }
+    }
+    let .Some(chosen) = picked else { return }
+    start_save(mut s, mut b, with_ext(chosen, f))
+}
+
+priv fn start_save(mut s: State, mut b: Backstage, path: str) needs { std.sys.Fs } {
+    let f = s.format
+    // The save window only asked about the name it saw, not about the numbered ones.
+    if !(f is .Pdf) && s.pages.len() > 1 {
+        for i in 0..s.pages.len() {
+            let each = numbered(path, i, s.pages.len())
+            if std.sys.Fs.exists(each) ?? false {
+                say_problem(mut s, "${file_name(each)} already exists. Save under another name.")
+                return
+            }
+        }
+    }
+    s.phase = .Saving
+    s.notice = .None
+    b.saving = .Some(SaveJob { path: path.clone(), format: f, pdf: PdfWriter.new() })
+}
+
+/// `Fs.write` replaces a file safely but makes new ones readable by their owner only, which is
+/// wrong for a shared folder. It keeps the rights of a file that exists, so create it first.
+priv fn put_file(path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.close_quiet(std.sys.Fs.open(path, .Truncate)?) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// Writes the next page. Returns the finished file's path after the last one.
+priv fn save_step(s: State, dir: str, mut job: SaveJob) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, image.Error }
+{
+    let n = s.pages.len()
+    if job.ix < n {
+        let p = s.pages[job.ix]
+        let r = finished_page(p, raw_path(dir, p.id))?
+        let one = numbered(job.path, job.ix, n)
+        match job.format {
+            .Pdf => job.pdf.add(r, p.mode)?
+            .Jpeg => put_file(one, encode_jpeg(r)?)?
+            .Png => put_file(one, encode_png(r)?)?
+            .Tiff => put_file(one, encode_tiff(r))?
+        }
+        job.ix += 1
+        if job.ix < n { return .None }
+    }
+    if job.format is .Pdf {
+        let pdf = std.mem.replace(mut job.pdf, PdfWriter.new())
+        put_file(job.path, pdf.finish())?
+        return .Some(job.path.clone())
+    }
+    .Some(numbered(job.path, 0, n))
+}
+
+priv fn stop_search(mut b: Backstage) needs { std.sys.Process } {
+    match move std.mem.replace(mut b.search, .None) {
+        .Some(job) => job.stop()
+        .None => {}
+    }
+}
+
+priv fn stop_scan(mut b: Backstage) needs { std.sys.Process } {
+    match move std.mem.replace(mut b.scan, .None) {
+        .Some(job) => job.discard()
+        .None => {}
+    }
+}
+
+const STOP_PATIENCE_NS: u64 = 15000000000
+
+priv fn ask_scan_to_stop(mut b: Backstage) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    b.stop_by = std.sys.Clock.now() + STOP_PATIENCE_NS
+    match move std.mem.replace(mut b.scan, .None) {
+        .Some(job) => {
+            let _ = try job.ask_to_stop()
+            drop_scan(std.mem.replace(mut b.scan, .Some(move job)))
+        }
+        .None => {}
+    }
+}
+
+priv fn begin_search(mut s: State, mut b: Backstage) needs { std.sys.Process } {
+    stop_search(mut b)
+    let started = try { Option.Some(Search.start(b.helper, b.dir)?) } catch { _ => Option<Search>.None }
+    let failed = started is .None
+    let _none = std.mem.replace(mut b.search, move started)
+    drop_search(move _none)
+    if failed {
+        devices_found(mut s, [])
+        scan_failed(mut s, 2)
+    }
+}
+
+priv fn drop_search(move old: Option<Search>) needs { std.sys.Process } {
+    match move old {
+        .Some(job) => job.stop()
+        .None => {}
+    }
+}
+
+priv fn drop_scan(move old: Option<ScanJob>) needs { std.sys.Process } {
+    match move old {
+        .Some(job) => job.discard()
+        .None => {}
+    }
+}
+
+priv fn begin_scan(mut s: State, mut b: Backstage) needs { std.sys.Process } {
+    b.mode = s.color
+    b.paper = s.paper
+    let raw = raw_path(b.dir, b.next_id)
+    let started = try {
+        Option.Some(ScanJob.start(b.helper, b.dir, raw, s.devices[s.device].id, s.color, s.dpi)?)
+    } catch { _ => Option<ScanJob>.None }
+    let failed = started is .None
+    drop_scan(std.mem.replace(mut b.scan, move started))
+    if failed { scan_failed(mut s, 2) }
+}
+
+priv fn carry_out(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    let todo = take_requests(mut s)
+    for r in todo {
+        match r {
+            .Search => begin_search(mut s, mut b)
+            .StartScan => begin_scan(mut s, mut b)
+            .StopScan => ask_scan_to_stop(mut b)
+            .Redraw(id) => redraw(mut s, mut b, id, mut sh)
+            .Drop(id) => {
+                let _ = b.previews.remove(id)
+                if b.pictures.remove(id) is .Some(tex) { sh.release_image(tex) }
+                let _ = try std.sys.Fs.remove_tree(raw_path(b.dir, id))
+            }
+            .SaveAs => begin_save(mut s, mut b)
+            .ShowFile => {
+                let _ = try ui.desktop.reveal_file(s.saved_path)
+            }
+        }
+    }
+    !todo.is_empty()
+}
+
+priv fn follow_search(mut s: State, mut b: Backstage) -> bool needs { std.sys.Process, std.sys.Fs } {
+    match move std.mem.replace(mut b.search, .None) {
+        .None => false
+        .Some(job) => {
+            let search = move job
+            if !(search.ended() ?? true) {
+                drop_search(std.mem.replace(mut b.search, .Some(move search)))
+                return false
+            }
+            let found = search.finish() catch { _ => [] }
+            devices_found(mut s, found)
+            true
+        }
+    }
+}
+
+/// Down and back up again, four seconds each way.
+priv fn sweep_at(now_ns: u64) -> f32 {
+    let ms = now_ns / 1000000 % 8000
+    let way = if ms < 4000 { ms } else { 8000 - ms }
+    way.to_f32() / 4000.0
+}
+
+priv fn follow_scan(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
+    needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    match move std.mem.replace(mut b.scan, .None) {
+        .None => false
+        .Some(running) => {
+            let job = move running
+            let now = job.poll() catch { _ => Progress.Failed(6) }
+            if s.phase is .Stopping {
+                if now is .Done(_) | .Failed(_) || std.sys.Clock.now() > b.stop_by {
+                    job.discard()
+                    let _ = try std.sys.Fs.remove_tree("${raw_path(b.dir, b.next_id)}.stop")
+                    scan_stopped(mut s)
+                } else { drop_scan(std.mem.replace(mut b.scan, .Some(move job))) }
+                return true
+            }
+            match now {
+                .Waiting => {
+                    drop_scan(std.mem.replace(mut b.scan, .Some(move job)))
+                    if s.live.rows > 0 { return false }
+                    s.live.sweep = sweep_at(std.sys.Clock.now())
+                }
+                .More => {
+                    let (w, h, rgba) = job.preview.shown(b.paper, Levels {}, 0)
+                    let tex = sh.replace_image(s.live.tex, rgba, w, h)
+                    s.live = Live { tex, tw: w, th: h, rows: std.num.min<u64>(job.preview.rows, h) }
+                    drop_scan(std.mem.replace(mut b.scan, .Some(move job)))
+                }
+                .Done(rows) => {
+                    let pv = job.close()
+                    let id = b.next_id
+                    b.next_id += 1
+                    let p = Page {
+                        id, hdr: ScanHeader { h: rows, ..pv.hdr }
+                        mode: b.mode, paper: b.paper, levels: pv.levels()
+                    }
+                    b.previews.insert(id, move pv)
+                    page_arrived(mut s, p)
+                }
+                .Failed(code) => {
+                    job.discard()
+                    scan_failed(mut s, code)
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn follow_save(mut s: State, mut b: Backstage) -> bool needs { std.sys.Fs } {
+    let .Some(job) = std.mem.replace(mut b.saving, .None) else { return false }
+    let step = save_step(s, b.dir, mut job) catch {
+        _ => {
+            say_problem(mut s, "The file could not be saved. Check that the folder can be written to and has free space.")
+            return true
+        }
+    }
+    match step {
+        .Some(path) => saved(mut s, path)
+        .None => b.saving = .Some(move job)
+    }
+    true
+}
+
+priv fn close_backstage(move b: Backstage) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let dir = b.dir.clone()
+    // Let a running scan cancel properly, but do not keep a closed window waiting for long.
+    ask_scan_to_stop(mut b)
+    match move std.mem.replace(mut b.scan, .None) {
+        .Some(job) => {
+            let last = move job
+            for _ in 0..50u64 {
+                if (last.poll() catch { _ => Progress.Failed(6) }) is .Done(_) | .Failed(_) { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            last.discard()
+        }
+        .None => {}
+    }
+    stop_search(mut b)
+    stop_scan(mut b)
+    let Backstage { search, scan, .. } = move b
+    drop_search(move search)
+    drop_scan(move scan)
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, msg)
     move cmds
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.run("Spike", 480.0, 240.0, State {}, draw, on) }
+/// One turn of everything outside the window. True if there is something new to draw.
+priv fn work(mut s: State, mut b: Backstage, mut sh: ui.Window) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    let asked = carry_out(mut s, mut b, mut sh)
+    let searched = follow_search(mut s, mut b)
+    let scanned = follow_scan(mut s, mut b, mut sh)
+    let wrote = follow_save(mut s, mut b)
+    asked || searched || scanned || wrote
 }
 
-test "add counts" {
+priv fn open_backstage(helper: Helper) -> Backstage needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "platen-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    Backstage { helper: helper.clone(), dir, previews: Map.new(), pictures: Map.new() }
+}
+
+priv fn run_app(args: [str]) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env }
+    fails { std.sys.IoError }
+{
+    let w: f32 = 1180.0
+    let h: f32 = 800.0
+    let sh = ui.Window.open(w, h, TITLE, .Light, .Standard { min_w_pt: 900.0, min_h_pt: 660.0 })
+    if !sh.is_open() { return 2 }
+    let b = open_backstage(find_helper(args))?
+    PlatformSys.set_icon()
     let s = State {}
-    let w = ui.Scene.open<Msg>(64, 480.0, 240.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    w.input_with(mut s, .Activate { id: ui.key("root").child("add") }, draw, on)
-    assert s.count == 1
+    let scene = ui.Scene.open<Msg>(256, w, h)
+    let blank = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, blank)
+    let text = ui.OutlineText {}
+    let open = true
+    while open {
+        if work(mut s, mut b, mut sh) { scene.invalidate() }
+        if !s.requests.is_empty() { continue }
+        let kind = scene.step_host_with(s, mut sh, draw)
+        if !(kind is .Idle) { let _ = sh.present(mut scene, kind, scene.wants_frame()) }
+        let busy = s.searching || !(s.phase is .Idle)
+        let alive = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+            sh.poll_inputs_with(if busy { 25 } else { 250 }, mut into, mut scene, mut s, text, draw, on)
+        }
+        if s.quit { open = false }
+        else if !alive {
+            open = !close_asked(mut s)
+            scene.invalidate()
+        }
+    }
+    close_backstage(move b)
+    sh.close()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, PlatformSys, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--sim-helper" {
+            return sim_helper(args.view_of()[1..]) catch { _ => 6 }
+        }
+        if args.len() > 1 && args[0] == "--self-test" {
+            return self_test(args[1]) catch { _ => 9 }
+        }
+        if args.len() > 1 && args[0] == "--scan-once" {
+            return scan_once(args[1], find_helper(args)) catch { _ => 9 }
+        }
+        run_app(args) catch { _ => 2 }
+    }
 }

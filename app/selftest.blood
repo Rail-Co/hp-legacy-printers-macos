@@ -1,0 +1,149 @@
+/// `scanapp --self-test DIR` drives the real app, without a visible window, through a whole
+/// session with the pretend scanner. It leaves a picture of each state and every saved file in
+/// DIR, and exits 0 only if all of it worked. CI runs it on macOS and Windows.
+namespace scanapp
+
+priv struct Bench { s: State, sh: ui.Window, scene: ui.Scene<Msg>, dir: str }
+
+priv fn render(mut t: Bench) needs { ui.WindowHost } {
+    t.scene.invalidate()
+    let kind = t.scene.step_host_with(t.s, mut t.sh, draw)
+    let _ = t.sh.present_offscreen(mut t.scene, kind, false)
+}
+
+priv fn shot(mut t: Bench, name: str) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    render(mut t)
+    let ok = t.sh.screenshot(std.path.join(t.dir, "$name.png"))
+    check(ok, "picture of $name")
+}
+
+priv fn check(ok: bool, what: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if ok { "ok    $what" } else { "FAIL  $what" })
+    ok
+}
+
+/// Works until `done` holds, for at most half a minute.
+priv fn wait(mut t: Bench, mut b: Backstage, done: |State| -> bool) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock }
+{
+    for _ in 0..3000u64 {
+        let _ = work(mut t.s, mut b, mut t.sh)
+        if done(t.s) && t.s.requests.is_empty() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn saves(mut t: Bench, mut b: Backstage, f: Format, files: [str]) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    update(mut t.s, .SetFormat(f))
+    start_save(mut t.s, mut b, std.path.join(t.dir, "scan.${f.ext()}"))
+    let all = wait(mut t, mut b) { s => s.phase is .Idle }
+    for name in files { all = (std.sys.Fs.exists(std.path.join(t.dir, name)) ?? false) && all }
+    let quiet = match t.s.notice { .Some(n) => !n.bad, .None => false }
+    check(all && quiet, "save as ${f.label()}")
+}
+
+priv fn session(mut t: Bench, mut b: Backstage) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let ok = shot(mut t, "1-searching")
+    ok = check(wait(mut t, mut b) { s => !s.searching }, "search ends") && ok
+    ok = check(t.s.devices.len() == 1 && t.s.can_scan(), "scanner found") && ok
+    ok = shot(mut t, "2-ready") && ok
+
+    update(mut t.s, .Scan)
+    ok = check(wait(mut t, mut b) { s => s.live.th > 0 && s.live.rows * 2 > s.live.th }, "rows appear during the scan") && ok
+    ok = check(t.s.phase is .Scanning && t.s.pages.is_empty(), "still scanning at that point") && ok
+    ok = shot(mut t, "3-scanning") && ok
+    ok = check(wait(mut t, mut b) { s => s.phase is .Idle && s.pages.len() == 1 }, "scan becomes a page") && ok
+    ok = check(!t.s.pages[0].tex.is_none() && t.s.unsaved, "page is shown before saving") && ok
+    ok = shot(mut t, "4-page") && ok
+
+    update(mut t.s, .SetColor(.Gray))
+    update(mut t.s, .SetDpi(150))
+    update(mut t.s, .Scan)
+    ok = check(wait(mut t, mut b) { s => s.pages.len() == 2 }, "second page") && ok
+    update(mut t.s, .Turn(1))
+    update(mut t.s, .Clean)
+    ok = check(wait(mut t, mut b) { s => s.pages[1].tw > s.pages[1].th }, "rotated page is wide") && ok
+    ok = shot(mut t, "5-edited") && ok
+
+    ok = saves(mut t, mut b, .Pdf, ["scan.pdf"]) && ok
+    ok = shot(mut t, "6-saved") && ok
+    ok = saves(mut t, mut b, .Jpeg, ["scan-1.jpg", "scan-2.jpg"]) && ok
+    ok = saves(mut t, mut b, .Png, ["scan-1.png", "scan-2.png"]) && ok
+    ok = saves(mut t, mut b, .Tiff, ["scan-1.tiff", "scan-2.tiff"]) && ok
+    // The names are taken now, so saving again must refuse rather than overwrite.
+    start_save(mut t.s, mut b, std.path.join(t.dir, "scan.tiff"))
+    ok = check(t.s.phase is .Idle && t.s.notice is .Some(n) && n.bad, "existing files are kept") && ok
+
+    update(mut t.s, .Scan)
+    ok = check(wait(mut t, mut b) { s => s.live.rows > 0 }, "third scan starts") && ok
+    update(mut t.s, .Cancel)
+    ok = check(wait(mut t, mut b) { s => s.phase is .Idle } && t.s.pages.len() == 2, "stopping keeps earlier pages") && ok
+
+    update(mut t.s, .Turn(1))
+    b.helper = Helper { program: std.path.join(t.dir, "no-such-helper") }
+    update(mut t.s, .Scan)
+    ok = check(wait(mut t, mut b) { s => s.phase is .Idle } && t.s.notice is .Some(n) && n.bad, "a missing driver is explained") && ok
+    ok = shot(mut t, "7-problem") && ok
+    update(mut t.s, .FindDevices)
+    ok = check(wait(mut t, mut b) { s => !s.searching } && t.s.devices.is_empty(), "no scanner") && ok
+    ok = check(!close_asked(mut t.s), "closing asks about unsaved pages") && ok
+    ok = shot(mut t, "9-closing") && ok
+    update(mut t.s, .Delete)
+    update(mut t.s, .Delete)
+    update(mut t.s, .Dismiss)
+    let _ = wait(mut t, mut b) { s => s.pages.is_empty() }
+    shot(mut t, "8-no-scanner") && ok
+}
+
+/// `scanapp --scan-once DIR` is the hardware check: one real 75 dpi scan through the whole app.
+pub fn scan_once(dir: str, helper: Helper) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let sh = ui.Window.open(1180.0, 800.0, TITLE, .Light, .Headless)
+    if !check(sh.is_open(), "window opens") { return 2 }
+    let b = open_backstage(helper)?
+    let t = Bench { s: State {}, sh: move sh, scene: ui.Scene.open<Msg>(256, 1180.0, 800.0), dir: dir.clone() }
+    let ok = check(wait(mut t, mut b) { s => !s.searching } && t.s.can_scan(), "scanner found")
+    if ok {
+        std.sys.Stdio.eprintln("      ${t.s.devices[0].name}")
+        update(mut t.s, .SetDpi(75))
+        update(mut t.s, .Scan)
+        // An old lamp may need several waits of half a minute.
+        let part = false
+        for _ in 0..6u64 {
+            if (wait(mut t, mut b) { s => s.live.rows > 0 || s.phase is .Idle }) { part = t.s.phase is .Scanning; break }
+        }
+        ok = check(part, "rows appear during the scan")
+        ok = shot(mut t, "real-scanning") && ok
+        for _ in 0..6u64 { if (wait(mut t, mut b) { s => s.phase is .Idle }) { break } }
+        ok = check(t.s.pages.len() == 1, "scan becomes a page") && ok
+        if t.s.notice is .Some(n) { std.sys.Stdio.eprintln("      ${n.text}") }
+        ok = shot(mut t, "real-page") && ok
+        if t.s.pages.len() == 1 { ok = saves(mut t, mut b, .Pdf, ["scan.pdf"]) && ok }
+    }
+    close_backstage(move b)
+    t.sh.close()
+    if ok { 0 } else { 1 }
+}
+
+pub fn self_test(dir: str) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, PlatformSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let sh = ui.Window.open(1180.0, 800.0, TITLE, .Light, .Headless)
+    if !check(sh.is_open(), "window opens") { return 2 }
+    let b = open_backstage(Helper { program: exe_path(), first: ["--sim-helper"] })?
+    let t = Bench { s: State {}, sh: move sh, scene: ui.Scene.open<Msg>(256, 1180.0, 800.0), dir: dir.clone() }
+    let ok = session(mut t, mut b)
+    close_backstage(move b)
+    t.sh.close()
+    if ok { 0 } else { 1 }
+}

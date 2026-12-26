@@ -1,0 +1,150 @@
+/// Runs a scanner helper as a child process and follows the file it writes. Reading a growing
+/// file works the same on macOS and Windows, and a driver that crashes cannot take the app with it.
+namespace scanapp
+
+/// How to start the helper: a program and the arguments that always come first.
+pub struct Helper { program: str, first: Vec<str> = [] }
+
+/// Page bytes read per turn of the window loop, so a fast scanner cannot freeze the window.
+const READ_STEP: u64 = 6000000
+
+/// Longest side of the picture kept for the screen.
+pub const SCREEN_EDGE: u64 = 1800
+
+priv fn start(h: Helper, args: [str], out: str, err: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(h.program)
+    for a in h.first { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: out.clone(), append: false }
+        stderr: .File { path: err.clone(), append: false }
+        own_group: true
+        reset_sigpipe: true
+    })?
+}
+
+priv fn exit_code(e: std.sys.Exit) -> u64 {
+    match e { .Code { code } => code.to_u64(), _ => 1 }
+}
+
+/// A search for scanners.
+pub struct Search { child: std.sys.IoChild, out: str }
+
+pub fn Search.start(h: Helper, dir: str) -> Search needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.path.join(dir, "devices.txt")
+    let child = start(h, ["-L"], out, std.path.join(dir, "devices.log"))?
+    Search { child, out }
+}
+
+pub fn Search.ended(mut s: Search) -> bool fails { std.sys.IoError } {
+    s.child.try_wait()? is .Some(_)
+}
+
+/// The scanners a search that has ended found.
+pub fn Search.finish(move s: Search) -> Vec<Device>
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let out = s.out
+    let _ = s.child.close_exit()?
+    parse_devices(std.sys.Fs.read_text(out)?)
+}
+
+/// One running scan.
+pub struct ScanJob {
+    child: std.sys.IoChild
+    raw: str
+    /// Bytes of the file already shown; 0 until the header has arrived.
+    at: u64 = 0
+    preview: Preview
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// Nothing new.
+    Waiting
+    /// More rows are in the preview.
+    More
+    /// All rows are in. Holds how many the scanner sent.
+    Done(u64)
+    Failed(u64)
+}
+
+pub fn ScanJob.start(h: Helper, dir: str, raw: str, device: str, mode: ColorMode, dpi: u64) -> ScanJob
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let args: Vec<str> = ["-d", device.clone(), "-m", mode.wire(), "-r", "$dpi", "-S", raw.clone()]
+    let child = start(h, args, std.path.join(dir, "scan.txt"), std.path.join(dir, "scan.log"))?
+    let unknown = ScanHeader { w: 1, h: 1, ch: 1, dpi }
+    ScanJob { child, raw: raw.clone(), preview: Preview.start(unknown, 1) }
+}
+
+/// Reads what the helper has written since last time. True if there was anything.
+priv fn read_more(mut j: ScanJob) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(j.raw)? { return false }
+    let fd = std.sys.Fs.open(j.raw, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if j.at == 0 {
+        let head = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(fd, 0, HEADER_LEN, mut head)? < HEADER_LEN { return false }
+        let .Some(hdr) = parse_header(head) else { fail std.sys.io(.Invalid, j.raw) }
+        j.preview = Preview.start(hdr, SCREEN_EDGE)
+        j.at = HEADER_LEN
+    }
+    let chunk = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, j.at, READ_STEP, mut chunk)?
+    if n == 0 { return false }
+    j.at += n
+    j.preview.feed(chunk)
+    true
+}
+
+pub fn ScanJob.poll(mut j: ScanJob) -> Progress needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Ask first, read second: bytes written just before the exit are then never missed.
+    let ended = j.child.try_wait()?
+    if read_more(mut j)? { return .More }
+    let .Some(e) = ended else { return .Waiting }
+    let code = exit_code(e)
+    if code != 0 { return .Failed(code) }
+    if j.at == 0 { return .Failed(5) }
+    let rows = (j.at - HEADER_LEN) / (j.preview.hdr.w * j.preview.hdr.ch)
+    if rows == 0 { return .Failed(5) }
+    j.preview.finish()
+    .Done(rows)
+}
+
+/// Asks the helper to cancel, so the scanner returns to rest instead of hanging half way.
+pub fn ScanJob.ask_to_stop(j: ScanJob) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("${j.raw}.stop", "")?
+}
+
+/// Ends the job and hands over its picture. A helper that still runs is stopped.
+pub fn ScanJob.close(move j: ScanJob) -> Preview needs { std.sys.Process } {
+    j.child.abort()
+    j.preview
+}
+
+pub fn ScanJob.discard(move j: ScanJob) needs { std.sys.Process } { let _ = j.close() }
+
+/// Reads a finished scan back from disk at full resolution.
+pub fn load_raster(raw: str) -> Raster needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(raw)?
+    let .Some(hdr) = parse_header(bytes) else { fail std.sys.io(.Invalid, raw) }
+    let stride = hdr.w * hdr.ch
+    let h = (bytes.len() - HEADER_LEN) / stride
+    let data: Vec<u8> = Vec.with_capacity<u8>(h * stride)
+    data.push_bytes(bytes.view_of()[HEADER_LEN..HEADER_LEN + h * stride])
+    Raster { w: hdr.w, h, ch: hdr.ch, dpi: hdr.dpi, data }
+}
+
+/// The page as it should be saved: cut to the paper, cleaned, turned.
+pub fn finished_page(p: Page, raw: str) -> Raster needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = load_raster(raw)?
+    if p.paper.pixels(r.dpi) is .Some((w, h)) { r = crop(move r, w, h) }
+    if p.cleaned { clean(mut r, p.levels) }
+    if p.turns == 0 { r } else { rotate(r, p.turns) }
+}
+
+pub fn Search.stop(move s: Search) needs { std.sys.Process } { s.child.abort() }

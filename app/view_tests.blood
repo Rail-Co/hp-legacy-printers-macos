@@ -1,0 +1,48 @@
+namespace scanapp
+
+priv fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, msg)
+    move cmds
+}
+
+priv fn ready_state() -> State {
+    let s = State {}
+    devices_found(mut s, [Device { id: "a", name: "HP DeskJet 2130" }])
+    let _ = take_requests(mut s)
+    s
+}
+
+/// Presses the button at `id` in a real frame and returns what the app then asks for.
+priv fn press(mut s: State, id: ui.Id) -> Vec<Request> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id }, draw, on_msg)
+    take_requests(mut s)
+}
+
+test "pressing Scan in the window starts a scan" {
+    let s = ready_state()
+    assert press(mut s, ui.key("root").child("panel").child("scan")) == [.StartScan]
+    assert s.phase is .Scanning
+}
+
+test "Save cannot be pressed before there is a page" {
+    let s = ready_state()
+    assert press(mut s, ui.key("root").child("panel").child("save").child("go")).is_empty()
+}
+
+test "pressing a resolution selects it" {
+    let s = ready_state()
+    let _ = press(mut s, ui.key("root").child("panel").child("dpi").child("pick").child("600"))
+    assert s.dpi == 600
+}
+
+test "the keyboard shortcut scans too" {
+    let s = ready_state()
+    let w = ui.Scene.open<Msg>(256, 1180.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'r' }, mods: ui.Mods { cmd: true } }, draw, on_msg)
+    assert take_requests(mut s) == [.StartScan]
+}

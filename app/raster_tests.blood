@@ -1,0 +1,126 @@
+namespace scanapp
+
+priv fn gray(w: u64, h: u64, data: Vec<u8>) -> Raster {
+    Raster { w, h, ch: 1, dpi: 100, data: data.clone() }
+}
+
+test "a stream header survives encoding and parsing" {
+    let hdr = ScanHeader { w: 2550, h: 3508, ch: 3, dpi: 300 }
+    let bytes = encode_header(hdr)
+    assert bytes.len() == HEADER_LEN
+    assert parse_header(bytes) == .Some(hdr)
+}
+
+test "a header that is short or damaged is refused" {
+    let bytes = encode_header(ScanHeader { w: 10, h: 10, ch: 1, dpi: 75 })
+    assert parse_header(bytes.view_of()[0..40]) == .None
+    bytes[0] = 'X'
+    assert parse_header(bytes) == .None
+}
+
+test "a header with impossible dimensions is refused" {
+    assert parse_header(encode_header(ScanHeader { w: 0, h: 10, ch: 1, dpi: 75 })) == .None
+    assert parse_header(encode_header(ScanHeader { w: 10, h: 10, ch: 2, dpi: 75 })) == .None
+    assert parse_header(encode_header(ScanHeader { w: 900000, h: 10, ch: 1, dpi: 75 })) == .None
+}
+
+test "a quarter turn clockwise moves the bottom left pixel to the top left" {
+    // 1 2 3        4 1
+    // 4 5 6   ->   5 2
+    //              6 3
+    let r = rotate(gray(3, 2, [1, 2, 3, 4, 5, 6]), 1)
+    assert r.w == 2 && r.h == 3
+    assert r.data == [4, 1, 5, 2, 6, 3]
+}
+
+test "four quarter turns restore the page" (seed: u64) {
+    let w = 1 + seed % 5
+    let h = 1 + seed % 3
+    let data: Vec<u8> = []
+    for i in 0..w * h * 3 { data.push((i * 7 % 251).to_u8()) }
+    let src = Raster { w, h, ch: 3, dpi: 300, data }
+    let r = rotate(rotate(rotate(rotate(src, 1), 1), 1), 1)
+    assert r.w == src.w && r.h == src.h && r.data == src.data
+    assert rotate(src, 2).data == rotate(rotate(src, 1), 1).data
+}
+
+test "cropping keeps the top left corner of the glass" {
+    let r = crop(gray(3, 3, [1, 2, 3, 4, 5, 6, 7, 8, 9]), 2, 2)
+    assert r.w == 2 && r.h == 2
+    assert r.data == [1, 2, 4, 5]
+}
+
+test "cropping to something larger than the page changes nothing" {
+    let r = crop(gray(2, 2, [1, 2, 3, 4]), 90, 90)
+    assert r.w == 2 && r.h == 2 && r.data == [1, 2, 3, 4]
+}
+
+test "A4 at 300 dpi is 2480 by 3507 pixels" {
+    let px = Paper.A4.pixels(300)
+    assert px == .Some((2480, 3507))
+    assert Paper.Glass.pixels(300) == .None
+}
+
+test "cleaning turns grey paper white and keeps ink dark" {
+    let data: Vec<u8> = []
+    for _ in 0..900u64 { data.push(222) }
+    for _ in 0..100u64 { data.push(40) }
+    let r = gray(100, 10, data)
+    let lv = find_levels(r)
+    clean(mut r, lv)
+    assert r.data[0] == 255
+    assert r.data[999] < 20
+}
+
+test "cleaning a blank page does not invent marks" {
+    let data: Vec<u8> = Vec.filled<u8>(400, 240)
+    let r = gray(20, 20, data)
+    let lv = find_levels(r)
+    clean(mut r, lv)
+    assert r.data[0] == 255 && r.data[399] == 255
+}
+
+test "a live preview fills in rows as bytes arrive" {
+    let p = Preview.start(ScanHeader { w: 4, h: 4, ch: 1, dpi: 100 }, 2)
+    assert p.w == 2 && p.h == 2 && p.rows == 0
+    p.feed([10, 10, 20, 20, 10, 10])
+    assert p.rows == 0
+    p.feed([20, 20])
+    assert p.rows == 1
+    assert p.rgba.view_of()[0..8] == [10, 10, 10, 255, 20, 20, 20, 255]
+    // The part that has not been scanned yet stays transparent.
+    assert p.rgba[8 + 3] == 0
+}
+
+test "splitting the stream differently gives the same preview" (seed: u64) {
+    let hdr = ScanHeader { w: 7, h: 9, ch: 3, dpi: 100 }
+    let data: Vec<u8> = []
+    for i in 0..7u64 * 9 * 3 { data.push((i * 31 % 256).to_u8()) }
+    let whole = Preview.start(hdr, 4)
+    whole.feed(data)
+    whole.finish()
+    let split = Preview.start(hdr, 4)
+    let at: u64 = 0
+    let step = 1 + seed * 5
+    while at < data.len() {
+        let end = std.num.min<u64>(at + step, data.len())
+        split.feed(data.view_of()[at..end])
+        at = end
+    }
+    split.finish()
+    assert split.rgba == whole.rgba && split.h == whole.h
+}
+
+test "a scan that ends early keeps only the rows that arrived" {
+    let p = Preview.start(ScanHeader { w: 2, h: 100, ch: 1, dpi: 100 }, 100)
+    p.feed([1, 2, 3, 4])
+    p.finish()
+    assert p.h == 2 && p.rgba.len() == 2 * 2 * 4
+}
+
+test "a scan longer than announced still shows every row" {
+    let p = Preview.start(ScanHeader { w: 1, h: 1, ch: 1, dpi: 100 }, 100)
+    p.feed([1, 2, 3])
+    p.finish()
+    assert p.h == 3
+}
